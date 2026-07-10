@@ -39,6 +39,7 @@ _INTERVAL_MAP = {
 # scheduling is delegated to :mod:`backtest.loaders.base`.
 _CCXT_TIMEOUT_MS = positive_env_int("CCXT_TIMEOUT_MS", 15_000)
 _CCXT_FETCH_BUDGET_S = positive_env_float("CCXT_FETCH_BUDGET_S", 60.0)
+_FUNDING_HOURS = {0, 8, 16}
 
 
 def _parse_ccxt_symbol(code: str) -> tuple[str, str]:
@@ -208,7 +209,74 @@ class DataLoader:
         result["execution_open"] = trade["open"]
         for column in ("open", "high", "low", "close"):
             result[f"mark_{column}"] = mark[column]
+
+        funding = cls._fetch_funding_history(exchange, symbol, since_ms, end_ms)
+        if funding.index.has_duplicates:
+            raise ValueError(f"duplicate funding settlement for {symbol}")
+        required = result.index[result.index.hour.isin(_FUNDING_HOURS)]
+        missing = required.difference(funding.index)
+        if not missing.empty:
+            raise ValueError(
+                f"funding settlement data is missing for {symbol}: "
+                f"{', '.join(str(ts) for ts in missing)}"
+            )
+
+        result["funding_rate"] = 0.0
+        result["funding_settlement_time"] = pd.NaT
+        aligned = funding.index.intersection(result.index)
+        if not aligned.empty:
+            result.loc[aligned, "funding_rate"] = funding.loc[aligned, "funding_rate"]
+            result.loc[aligned, "funding_settlement_time"] = aligned
         return result
+
+    @staticmethod
+    def _fetch_funding_history(
+        exchange, symbol: str, since_ms: int, end_ms: int,
+    ) -> pd.DataFrame:
+        """Fetch bounded historical funding settlements for one USD-M swap."""
+        import ccxt
+
+        rows: list[dict] = []
+        cursor = since_ms
+        limit = 1000
+        deadline = time.monotonic() + _CCXT_FETCH_BUDGET_S
+        label = f"ccxt funding fetch for {symbol}"
+
+        for _ in range(200):
+            check_budget(deadline, label, budget_s=_CCXT_FETCH_BUDGET_S)
+            page = retry_with_budget(
+                lambda: exchange.fetch_funding_rate_history(
+                    symbol, since=cursor, limit=limit
+                ),
+                transient=ccxt.NetworkError,
+                deadline=deadline,
+                label=label,
+            )
+            if not page:
+                break
+            rows.extend(page)
+            last_ts = int(page[-1]["timestamp"])
+            if last_ts >= end_ms or len(page) < limit:
+                break
+            cursor = last_ts + 1
+
+        if not rows:
+            return pd.DataFrame(
+                {"funding_rate": pd.Series(dtype=float)},
+                index=pd.DatetimeIndex([], name="trade_date"),
+            )
+
+        frame = pd.DataFrame({
+            "trade_date": pd.to_datetime(
+                [row["timestamp"] for row in rows], unit="ms"
+            ),
+            "funding_rate": pd.to_numeric(
+                [row["fundingRate"] for row in rows], errors="raise"
+            ),
+        }).set_index("trade_date").sort_index()
+        start_dt = pd.Timestamp(since_ms, unit="ms")
+        end_dt = pd.Timestamp(end_ms, unit="ms")
+        return frame[(frame.index >= start_dt) & (frame.index < end_dt)]
 
     @staticmethod
     def _fetch_one(
