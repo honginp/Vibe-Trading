@@ -19,9 +19,20 @@ def _hourly_rows(opens: list[float]) -> list[list[float]]:
 
 
 class _PerpetualExchange:
-    def __init__(self, *, mark_rows: list[list[float]] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        mark_rows: list[list[float]] | None = None,
+        funding_rows: list[dict[str, object]] | None = None,
+    ) -> None:
         self.trade_rows = _hourly_rows([100.0, 101.0])
         self.mark_rows = mark_rows if mark_rows is not None else _hourly_rows([99.0, 100.0])
+        start = int(pd.Timestamp("2024-01-01 00:00:00").timestamp() * 1000)
+        self.funding_rows = (
+            funding_rows
+            if funding_rows is not None
+            else [{"timestamp": start, "fundingRate": 0.0}]
+        )
         self.calls: list[dict[str, object]] = []
 
     def fetch_ohlcv(self, symbol, timeframe, since=None, limit=None, params=None):
@@ -33,6 +44,14 @@ class _PerpetualExchange:
             "params": params,
         })
         return self.mark_rows if params == {"price": "mark"} else self.trade_rows
+
+    def fetch_funding_rate_history(self, symbol, since=None, limit=None):
+        self.calls.append({
+            "funding_symbol": symbol,
+            "since": since,
+            "limit": limit,
+        })
+        return self.funding_rows
 
 
 def test_spot_symbol_keeps_existing_ccxt_contract() -> None:
@@ -97,6 +116,58 @@ def test_perpetual_fetch_rejects_unsynchronized_mark_rows(monkeypatch) -> None:
     from backtest.loaders.ccxt_loader import DataLoader
 
     with pytest.raises(ValueError, match="mark-price timestamps"):
+        DataLoader().fetch(
+            ["BTC-USDT-PERP"], "2024-01-01", "2024-01-01", interval="1H"
+        )
+
+
+def test_perpetual_fetch_aligns_explicit_zero_funding_settlement(monkeypatch) -> None:
+    exchange = _PerpetualExchange()
+    monkeypatch.setattr(
+        "backtest.loaders.ccxt_loader.DataLoader._get_exchange",
+        lambda _self, instrument_type="spot": exchange,
+    )
+
+    from backtest.loaders.ccxt_loader import DataLoader
+
+    frame = DataLoader().fetch(
+        ["BTC-USDT-PERP"], "2024-01-01", "2024-01-01", interval="1H"
+    )["BTC-USDT-PERP"]
+
+    assert frame["funding_rate"].tolist() == [0.0, 0.0]
+    assert frame["funding_settlement_time"].iloc[0] == pd.Timestamp("2024-01-01")
+    assert pd.isna(frame["funding_settlement_time"].iloc[1])
+
+
+def test_perpetual_fetch_rejects_missing_required_funding_settlement(monkeypatch) -> None:
+    exchange = _PerpetualExchange(funding_rows=[])
+    monkeypatch.setattr(
+        "backtest.loaders.ccxt_loader.DataLoader._get_exchange",
+        lambda _self, instrument_type="spot": exchange,
+    )
+
+    from backtest.loaders.ccxt_loader import DataLoader
+
+    with pytest.raises(ValueError, match="funding settlement"):
+        DataLoader().fetch(
+            ["BTC-USDT-PERP"], "2024-01-01", "2024-01-01", interval="1H"
+        )
+
+
+def test_perpetual_fetch_rejects_duplicate_funding_settlement(monkeypatch) -> None:
+    start = int(pd.Timestamp("2024-01-01 00:00:00").timestamp() * 1000)
+    exchange = _PerpetualExchange(funding_rows=[
+        {"timestamp": start, "fundingRate": 0.0001},
+        {"timestamp": start, "fundingRate": 0.0002},
+    ])
+    monkeypatch.setattr(
+        "backtest.loaders.ccxt_loader.DataLoader._get_exchange",
+        lambda _self, instrument_type="spot": exchange,
+    )
+
+    from backtest.loaders.ccxt_loader import DataLoader
+
+    with pytest.raises(ValueError, match="duplicate funding settlement"):
         DataLoader().fetch(
             ["BTC-USDT-PERP"], "2024-01-01", "2024-01-01", interval="1H"
         )
