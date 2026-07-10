@@ -7,6 +7,7 @@ import pytest
 
 from backtest.perpetual_risk import (
     AccountState,
+    CrossMarginRiskModel,
     ExecutionFrame,
     MaintenanceBracket,
     MaintenanceSchedule,
@@ -245,4 +246,105 @@ def test_isolated_evaluation_requires_isolated_account_and_margin() -> None:
         evaluate_isolated(
             AccountState(10_000.0, (position,), "cross", "active"),
             {position.symbol: frame},
+        )
+
+
+def test_cross_margin_shares_profitable_pnl_across_symbols() -> None:
+    losing_btc = PositionState("BTC-USDT-PERP", 1.0, 60_000.0, 100.0, 30.0, None)
+    profitable_eth = PositionState("ETH-USDT-PERP", -10.0, 3_000.0, 10.0, 15.0, None)
+    account = AccountState(
+        wallet_balance=1_000.0,
+        positions=(losing_btc, profitable_eth),
+        margin_mode="cross",
+        terminal_status="active",
+    )
+    frames = {
+        "BTC-USDT-PERP": _risk_frame(
+            "BTC-USDT-PERP",
+            mark_open=60_000.0,
+            mark_high=60_100.0,
+            mark_low=59_500.0,
+            mark_close=59_800.0,
+        ),
+        "ETH-USDT-PERP": _risk_frame(
+            "ETH-USDT-PERP",
+            mark_open=2_850.0,
+            mark_high=2_900.0,
+            mark_low=2_800.0,
+            mark_close=2_850.0,
+        ),
+    }
+
+    snapshot = CrossMarginRiskModel().evaluate(account, frames, "adverse")
+
+    assert snapshot.status == "healthy"
+    assert snapshot.liquidation_targets == ()
+    assert snapshot.margin_balance == pytest.approx(1_500.0)
+    assert snapshot.initial_margin == pytest.approx(3_495.0)
+    assert snapshot.maintenance_margin == pytest.approx(363.5)
+    assert snapshot.available_balance == pytest.approx(-1_995.0)
+    assert snapshot.fidelity_flags == ("conservative_intrabar_assumption",)
+
+
+def test_cross_threshold_liquidates_every_position_and_is_terminal() -> None:
+    brackets = (MaintenanceBracket(1_000_000.0, 0.1, 0.0),)
+    positions = (
+        PositionState("BTC-USDT-PERP", 1.0, 100.0, 10.0, 0.0, None),
+        PositionState("ETH-USDT-PERP", 1.0, 100.0, 10.0, 0.0, None),
+    )
+    timestamp = pd.Timestamp("2026-01-01T01:00:00Z")
+
+    def frame(symbol: str, low: float) -> MarketRiskFrame:
+        return MarketRiskFrame(
+            timestamp=timestamp,
+            mark_open=100.0,
+            mark_high=100.0,
+            mark_low=low,
+            mark_close=low,
+            funding_rate=None,
+            funding_settlement_time=None,
+            schedule=MaintenanceSchedule.create(symbol, "v1", brackets),
+            source="synthetic",
+            fidelity_flags=(),
+        )
+
+    snapshot = CrossMarginRiskModel().evaluate(
+        AccountState(29.0, positions, "cross", "active"),
+        {
+            "BTC-USDT-PERP": frame("BTC-USDT-PERP", 90.0),
+            "ETH-USDT-PERP": frame("ETH-USDT-PERP", 100.0),
+        },
+        "adverse",
+    )
+
+    assert snapshot.margin_balance == pytest.approx(19.0)
+    assert snapshot.maintenance_margin == pytest.approx(19.0)
+    assert snapshot.status == "account_liquidation"
+    assert snapshot.liquidation_targets == ("BTC-USDT-PERP", "ETH-USDT-PERP")
+
+
+def test_cross_evaluation_rejects_unsynchronized_frames() -> None:
+    position = PositionState("BTC-USDT-PERP", 1.0, 60_000.0, 10.0, 0.0, None)
+    other = PositionState("ETH-USDT-PERP", 1.0, 3_000.0, 10.0, 0.0, None)
+    btc = _risk_frame(
+        position.symbol,
+        mark_open=60_000.0,
+        mark_high=60_100.0,
+        mark_low=59_900.0,
+        mark_close=60_000.0,
+    )
+    eth = _risk_frame(
+        other.symbol,
+        mark_open=3_000.0,
+        mark_high=3_010.0,
+        mark_low=2_990.0,
+        mark_close=3_000.0,
+    )
+    object.__setattr__(eth, "timestamp", eth.timestamp + pd.Timedelta(hours=1))
+
+    with pytest.raises(ValueError, match="synchronized"):
+        CrossMarginRiskModel().evaluate(
+            AccountState(10_000.0, (position, other), "cross", "active"),
+            {position.symbol: btc, other.symbol: eth},
+            "mark_open",
         )
