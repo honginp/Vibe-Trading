@@ -671,7 +671,38 @@ class BaseEngine(ABC):
                 if self.can_execute(symbol, 0, bar):
                     open_price = self.execution_open(bar)
                     price = self.apply_slippage(open_price, -current_pos.direction)
+                    realized = self._calc_pnl(
+                        symbol,
+                        current_pos.direction,
+                        current_pos.size,
+                        current_pos.entry_price,
+                        price,
+                    )
+                    exit_fee = self.calc_commission(
+                        current_pos.size,
+                        price,
+                        current_pos.direction,
+                        is_open=False,
+                    )
                     self._close_position(symbol, price, ts, "signal")
+                    if self.position_adjustment == "rebalance" and target_dir == 0:
+                        self._emit_position_event(
+                            {
+                                "type": "position_scaled_out",
+                                "timestamp": ts,
+                                "symbol": symbol,
+                                "before_quantity": (
+                                    current_pos.direction * current_pos.size
+                                ),
+                                "after_quantity": 0.0,
+                                "delta_quantity": (
+                                    -current_pos.direction * current_pos.size
+                                ),
+                                "price": price,
+                                "fee": exit_fee,
+                                "realized_pnl": realized,
+                            }
+                        )
                 else:
                     return  # blocked (e.g. limit-down can't sell)
 
@@ -729,19 +760,54 @@ class BaseEngine(ABC):
         timestamp: pd.Timestamp,
         equity: float,
     ) -> None:
-        if not self.can_execute(symbol, position.direction, bar):
-            return
         raw_price = self.execution_open(bar)
         if raw_price <= 0:
             return
-        price = self.apply_slippage(raw_price, position.direction)
         target_notional = abs(target_weight) * equity * position.leverage
         target_size = self.round_size(
-            self._calc_raw_size(symbol, target_notional, price), price
+            self._calc_raw_size(symbol, target_notional, raw_price), raw_price
         )
-        if target_size <= position.size:
+        if target_size < position.size:
+            if not self.can_execute(symbol, 0, bar):
+                return
+            price = self.apply_slippage(raw_price, -position.direction)
+            if target_size <= 0:
+                self._close_position(symbol, price, timestamp, "signal")
+                self._emit_position_event(
+                    {
+                        "type": "position_scaled_out",
+                        "timestamp": timestamp,
+                        "symbol": symbol,
+                        "before_quantity": position.direction * position.size,
+                        "after_quantity": 0.0,
+                        "delta_quantity": -position.direction * position.size,
+                        "price": price,
+                        "fee": self.calc_commission(
+                            position.size,
+                            price,
+                            position.direction,
+                            is_open=False,
+                        ),
+                        "realized_pnl": self._calc_pnl(
+                            symbol,
+                            position.direction,
+                            position.size,
+                            position.entry_price,
+                            price,
+                        ),
+                    }
+                )
+                return
+            self._scale_out(
+                symbol, position, target_size, price, timestamp
+            )
+            return
+        if target_size == position.size:
+            return
+        if not self.can_execute(symbol, position.direction, bar):
             return
 
+        price = self.apply_slippage(raw_price, position.direction)
         requested_delta = target_size - position.size
         unit_margin = self._calc_margin(symbol, 1.0, price, position.leverage)
         unit_fee = self.calc_commission(
@@ -790,6 +856,77 @@ class BaseEngine(ABC):
                 "delta_quantity": position.direction * delta,
                 "price": price,
                 "fee": fee,
+            }
+        )
+
+    def _scale_out(
+        self,
+        symbol: str,
+        position: Position,
+        target_size: float,
+        price: float,
+        timestamp: pd.Timestamp,
+    ) -> None:
+        closed_size = position.size - target_size
+        released_margin = self._calc_margin(
+            symbol, closed_size, position.entry_price, position.leverage
+        )
+        realized = self._calc_pnl(
+            symbol,
+            position.direction,
+            closed_size,
+            position.entry_price,
+            price,
+        )
+        exit_fee = self.calc_commission(
+            closed_size, price, position.direction, is_open=False
+        )
+        closed_entry_fee = position.entry_commission * (
+            closed_size / position.size
+        )
+        remaining_entry_fee = position.entry_commission - closed_entry_fee
+        self.capital += released_margin + realized - exit_fee
+        self.positions[symbol] = Position(
+            symbol=symbol,
+            direction=position.direction,
+            entry_price=position.entry_price,
+            entry_time=position.entry_time,
+            size=target_size,
+            leverage=position.leverage,
+            entry_bar_idx=position.entry_bar_idx,
+            entry_commission=remaining_entry_fee,
+        )
+        margin = self._calc_margin(
+            symbol, closed_size, position.entry_price, position.leverage
+        )
+        self.trades.append(
+            TradeRecord(
+                symbol=symbol,
+                direction=position.direction,
+                entry_price=position.entry_price,
+                exit_price=price,
+                entry_time=position.entry_time,
+                exit_time=timestamp,
+                size=closed_size,
+                leverage=position.leverage,
+                pnl=realized,
+                pnl_pct=realized / margin * 100 if margin > 1e-9 else 0.0,
+                exit_reason="position_scaled_out",
+                holding_bars=max(self._bar_idx - position.entry_bar_idx, 0),
+                commission=closed_entry_fee + exit_fee,
+            )
+        )
+        self._emit_position_event(
+            {
+                "type": "position_scaled_out",
+                "timestamp": timestamp,
+                "symbol": symbol,
+                "before_quantity": position.direction * position.size,
+                "after_quantity": position.direction * target_size,
+                "delta_quantity": -position.direction * closed_size,
+                "price": price,
+                "fee": exit_fee,
+                "realized_pnl": realized,
             }
         )
 
