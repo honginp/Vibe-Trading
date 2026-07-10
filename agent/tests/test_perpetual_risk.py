@@ -12,6 +12,8 @@ from backtest.perpetual_risk import (
     MaintenanceSchedule,
     MarketRiskFrame,
     PositionState,
+    evaluate_isolated,
+    maintenance_margin,
 )
 
 
@@ -138,4 +140,109 @@ def test_frames_reject_invalid_prices_and_unpaired_funding_fields() -> None:
             schedule=_schedule(),
             source="ccxt:binanceusdm",
             fidelity_flags=(),
+        )
+
+
+def _risk_frame(
+    symbol: str,
+    *,
+    mark_open: float,
+    mark_high: float,
+    mark_low: float,
+    mark_close: float,
+) -> MarketRiskFrame:
+    timestamp = pd.Timestamp("2026-01-01T01:00:00Z")
+    return MarketRiskFrame(
+        timestamp=timestamp,
+        mark_open=mark_open,
+        mark_high=mark_high,
+        mark_low=mark_low,
+        mark_close=mark_close,
+        funding_rate=None,
+        funding_settlement_time=None,
+        schedule=_schedule(symbol),
+        source="ccxt:binanceusdm",
+        fidelity_flags=(),
+    )
+
+
+def test_maintenance_margin_uses_symbol_bracket_and_cumulative_amount() -> None:
+    position = PositionState("BTC-USDT-PERP", 1.0, 40_000.0, 10.0, 0.0, 4_000.0)
+    schedule = _schedule()
+
+    assert maintenance_margin(position, 50_000.0, schedule) == pytest.approx(200.0)
+    assert maintenance_margin(position, 50_001.0, schedule) == pytest.approx(
+        50_001.0 * 0.005 - 50.0
+    )
+
+
+def test_maintenance_margin_rejects_notional_beyond_schedule() -> None:
+    position = PositionState("BTC-USDT-PERP", 10.0, 40_000.0, 10.0, 0.0, 40_000.0)
+
+    with pytest.raises(ValueError, match="does not cover"):
+        maintenance_margin(position, 30_000.0, _schedule())
+
+
+def test_isolated_liquidation_targets_only_breached_position() -> None:
+    losing_long = PositionState(
+        "BTC-USDT-PERP", 1.0, 60_000.0, 100.0, 30.0, 600.0
+    )
+    healthy_short = PositionState(
+        "ETH-USDT-PERP", -10.0, 3_000.0, 10.0, 15.0, 3_000.0
+    )
+    account = AccountState(
+        wallet_balance=20_000.0,
+        positions=(losing_long, healthy_short),
+        margin_mode="isolated",
+        terminal_status="active",
+    )
+    frames = {
+        "BTC-USDT-PERP": _risk_frame(
+            "BTC-USDT-PERP",
+            mark_open=60_000.0,
+            mark_high=60_100.0,
+            mark_low=59_500.0,
+            mark_close=59_800.0,
+        ),
+        "ETH-USDT-PERP": _risk_frame(
+            "ETH-USDT-PERP",
+            mark_open=3_000.0,
+            mark_high=3_010.0,
+            mark_low=2_900.0,
+            mark_close=2_950.0,
+        ),
+    }
+
+    snapshot = evaluate_isolated(account, frames)
+
+    assert snapshot.status == "position_liquidation"
+    assert snapshot.liquidation_targets == ("BTC-USDT-PERP",)
+    btc = snapshot.per_position[0]
+    eth = snapshot.per_position[1]
+    assert btc.mark_price == 59_500.0  # adverse mark_low for a long
+    assert btc.margin_balance == pytest.approx(100.0)
+    assert btc.maintenance_margin == pytest.approx(247.5)
+    assert eth.mark_price == 3_010.0  # adverse mark_high for a short
+    assert eth.margin_balance > eth.maintenance_margin
+
+
+def test_isolated_evaluation_requires_isolated_account_and_margin() -> None:
+    position = PositionState("BTC-USDT-PERP", 0.1, 60_000.0, 10.0, 0.0, None)
+    frame = _risk_frame(
+        "BTC-USDT-PERP",
+        mark_open=60_000.0,
+        mark_high=60_100.0,
+        mark_low=59_900.0,
+        mark_close=60_000.0,
+    )
+
+    with pytest.raises(ValueError, match="isolated_margin"):
+        evaluate_isolated(
+            AccountState(10_000.0, (position,), "isolated", "active"),
+            {position.symbol: frame},
+        )
+    with pytest.raises(ValueError, match="isolated account"):
+        evaluate_isolated(
+            AccountState(10_000.0, (position,), "cross", "active"),
+            {position.symbol: frame},
         )
