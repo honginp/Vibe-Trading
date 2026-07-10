@@ -690,3 +690,95 @@ class TestPositionScaleInAccounting:
         assert engine.capital >= 0.0
         assert engine.positions["BTC-USDT"].size < 1_000.0
         assert engine.position_events[-1]["type"] == "position_scaled_in"
+
+
+class TestPositionScaleOutAccounting:
+    def test_partial_scale_out_realizes_pnl_and_prorates_entry_fee(self) -> None:
+        index = pd.DatetimeIndex(
+            [pd.Timestamp("2026-01-01"), pd.Timestamp("2026-01-02")]
+        )
+        frame = pd.DataFrame(
+            {"open": [100.0, 120.0], "close": [100.0, 120.0]}, index=index
+        )
+        engine = _make_engine(
+            initial_cash=10_000.0,
+            leverage=10.0,
+            taker_rate=0.001,
+            slippage=0.0,
+            position_adjustment="rebalance",
+        )
+        engine._rebalance("BTC-USDT", 0.8, frame, index[0], 10_000.0)
+        before = engine.positions["BTC-USDT"]
+        capital_before = engine.capital
+
+        engine._bar_idx = 1
+        engine._rebalance("BTC-USDT", 0.4, frame, index[1], 10_000.0)
+
+        after = engine.positions["BTC-USDT"]
+        target_size = round(40_000.0 / 120.0, 6)
+        closed_size = before.size - target_size
+        realized = closed_size * (120.0 - 100.0)
+        released_margin = closed_size * 100.0 / 10.0
+        exit_fee = closed_size * 120.0 * 0.001
+        remaining_entry_fee = before.entry_commission * target_size / before.size
+        assert after.size == pytest.approx(target_size)
+        assert after.entry_price == before.entry_price
+        assert after.entry_commission == pytest.approx(remaining_entry_fee)
+        assert engine.capital == pytest.approx(
+            capital_before + released_margin + realized - exit_fee
+        )
+        trade = engine.trades[-1]
+        assert trade.size == pytest.approx(closed_size)
+        assert trade.pnl == pytest.approx(realized)
+        assert trade.commission == pytest.approx(
+            before.entry_commission - remaining_entry_fee + exit_fee
+        )
+        assert trade.exit_reason == "position_scaled_out"
+        event = engine.position_events[-1]
+        assert event["type"] == "position_scaled_out"
+        assert event["realized_pnl"] == pytest.approx(realized)
+
+    def test_tiny_same_direction_target_fully_closes_without_zero_position(self) -> None:
+        index = pd.DatetimeIndex(
+            [pd.Timestamp("2026-01-01"), pd.Timestamp("2026-01-02")]
+        )
+        frame = pd.DataFrame(
+            {"open": [100.0, 100.0], "close": [100.0, 100.0]}, index=index
+        )
+        engine = _make_engine(
+            initial_cash=10_000.0,
+            leverage=10.0,
+            taker_rate=0.001,
+            slippage=0.0,
+            position_adjustment="rebalance",
+        )
+        engine._rebalance("BTC-USDT", 0.5, frame, index[0], 10_000.0)
+        engine._bar_idx = 1
+        engine._rebalance("BTC-USDT", 1e-12, frame, index[1], 10_000.0)
+
+        assert "BTC-USDT" not in engine.positions
+        assert len(engine.trades) == 1
+        assert engine.position_events[-1]["after_quantity"] == 0.0
+
+    def test_direction_reversal_remains_full_close_then_open(self) -> None:
+        index = pd.DatetimeIndex(
+            [pd.Timestamp("2026-01-01"), pd.Timestamp("2026-01-02")]
+        )
+        frame = pd.DataFrame(
+            {"open": [100.0, 100.0], "close": [100.0, 100.0]}, index=index
+        )
+        engine = _make_engine(
+            initial_cash=10_000.0,
+            leverage=10.0,
+            taker_rate=0.001,
+            slippage=0.0,
+            position_adjustment="rebalance",
+        )
+        engine._rebalance("BTC-USDT", 0.5, frame, index[0], 10_000.0)
+        engine._bar_idx = 1
+        engine._rebalance("BTC-USDT", -0.5, frame, index[1], 10_000.0)
+
+        assert len(engine.trades) == 1
+        assert engine.trades[0].size > 0
+        assert engine.positions["BTC-USDT"].direction == -1
+        assert engine.positions["BTC-USDT"].size > 0
