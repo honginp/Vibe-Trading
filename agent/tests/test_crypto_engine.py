@@ -629,3 +629,64 @@ class TestStrictPerpetualFidelity:
         assert len(summary["maintenance_schedules"]["BTC-USDT-PERP"]["config_hash"]) == 64
         assert any(event["type"] == "risk_snapshot" for event in events)
         assert metrics["perpetual_risk"]["terminal_status"] == "completed"
+
+
+class TestPositionScaleInAccounting:
+    def test_scale_in_uses_delta_margin_fee_and_weighted_entry(self) -> None:
+        index = pd.DatetimeIndex(
+            [pd.Timestamp("2026-01-01"), pd.Timestamp("2026-01-02")]
+        )
+        frame = pd.DataFrame(
+            {"open": [100.0, 120.0], "close": [100.0, 120.0]}, index=index
+        )
+        engine = _make_engine(
+            initial_cash=10_000.0,
+            leverage=10.0,
+            taker_rate=0.001,
+            slippage=0.0,
+            position_adjustment="rebalance",
+        )
+        engine._rebalance("BTC-USDT", 0.5, frame, index[0], 10_000.0)
+        before = engine.positions["BTC-USDT"]
+        capital_before = engine.capital
+
+        engine._rebalance("BTC-USDT", 0.8, frame, index[1], 10_000.0)
+
+        after = engine.positions["BTC-USDT"]
+        target_size = round(80_000.0 / 120.0, 6)
+        delta = target_size - before.size
+        expected_fee = delta * 120.0 * 0.001
+        expected_margin = delta * 120.0 / 10.0
+        expected_entry = (
+            before.size * before.entry_price + delta * 120.0
+        ) / target_size
+        assert after.size == pytest.approx(target_size)
+        assert after.entry_price == pytest.approx(expected_entry)
+        assert after.entry_commission == pytest.approx(
+            before.entry_commission + expected_fee
+        )
+        assert engine.capital == pytest.approx(
+            capital_before - expected_margin - expected_fee
+        )
+        assert engine.position_events[-1]["delta_quantity"] == pytest.approx(delta)
+
+    def test_scale_in_caps_delta_when_capital_is_insufficient(self) -> None:
+        index = pd.DatetimeIndex(
+            [pd.Timestamp("2026-01-01"), pd.Timestamp("2026-01-02")]
+        )
+        frame = pd.DataFrame(
+            {"open": [100.0, 100.0], "close": [100.0, 100.0]}, index=index
+        )
+        engine = _make_engine(
+            initial_cash=10_000.0,
+            leverage=10.0,
+            taker_rate=0.001,
+            slippage=0.0,
+            position_adjustment="rebalance",
+        )
+        engine._rebalance("BTC-USDT", 0.9, frame, index[0], 10_000.0)
+        engine._rebalance("BTC-USDT", 1.0, frame, index[1], 10_000.0)
+
+        assert engine.capital >= 0.0
+        assert engine.positions["BTC-USDT"].size < 1_000.0
+        assert engine.position_events[-1]["type"] == "position_scaled_in"

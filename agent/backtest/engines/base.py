@@ -756,7 +756,14 @@ class BaseEngine(ABC):
             delta, price, position.direction, is_open=True
         )
         if margin + fee > self.capital:
-            return
+            ratio = self.capital / (margin + fee)
+            delta = self.round_size(delta * ratio * (1 - 1e-6), price)
+            margin = self._calc_margin(symbol, delta, price, position.leverage)
+            fee = self.calc_commission(
+                delta, price, position.direction, is_open=True
+            )
+            if delta <= 0 or margin + fee > self.capital:
+                return
 
         new_size = position.size + delta
         weighted_entry = (
