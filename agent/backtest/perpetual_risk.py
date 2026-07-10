@@ -216,7 +216,7 @@ class PositionRisk:
     unrealized_pnl: float
     initial_margin: float
     maintenance_margin: float
-    margin_balance: float
+    margin_balance: float | None
 
 
 @dataclass(frozen=True)
@@ -288,7 +288,7 @@ def _position_risk(
     frame: MarketRiskFrame,
     price_field: str,
     *,
-    margin_balance: float,
+    collateral: float | None,
 ) -> PositionRisk:
     mark_price = _select_mark_price(position, frame, price_field)
     unrealized = position.quantity * (mark_price - position.entry_price)
@@ -300,7 +300,7 @@ def _position_risk(
         unrealized_pnl=unrealized,
         initial_margin=notional / position.leverage,
         maintenance_margin=maintenance_margin(position, mark_price, frame.schedule),
-        margin_balance=margin_balance + unrealized,
+        margin_balance=None if collateral is None else collateral + unrealized,
     )
 
 
@@ -325,7 +325,7 @@ def evaluate_isolated(
                 position,
                 frame,
                 price_field,
-                margin_balance=position.isolated_margin,
+                collateral=position.isolated_margin,
             )
         )
 
@@ -350,3 +350,68 @@ def evaluate_isolated(
         liquidation_targets=liquidation_targets,
         fidelity_flags=tuple(sorted(flags)),
     )
+
+
+class CrossMarginRiskModel:
+    """Single-asset USDT cross-margin account risk calculation.
+
+    The model has no open-order margin.  It uses exactly:
+
+    ``margin_balance = wallet_balance + total_unrealized_pnl``
+    ``initial_margin = sum(position_initial_margin)``
+    ``maintenance_margin = sum(maintenance_margin_per_position)``
+    ``available_balance = margin_balance - initial_margin``
+    """
+
+    def evaluate(
+        self,
+        account: AccountState,
+        frames: dict[str, MarketRiskFrame],
+        price_field: str = "adverse",
+    ) -> RiskSnapshot:
+        if account.margin_mode != "cross":
+            raise ValueError("CrossMarginRiskModel requires a cross account")
+        if any(position.isolated_margin is not None for position in account.positions):
+            raise ValueError("cross positions must not carry isolated_margin")
+
+        contributions: list[PositionRisk] = []
+        flags: set[str] = set()
+        timestamps: set[pd.Timestamp] = set()
+        for position in account.positions:
+            frame = _frame_for(position, frames)
+            timestamps.add(frame.timestamp)
+            flags.update(frame.fidelity_flags)
+            contributions.append(
+                _position_risk(
+                    position,
+                    frame,
+                    price_field,
+                    collateral=None,
+                )
+            )
+
+        if len(timestamps) > 1:
+            raise ValueError("cross-margin risk frames must be timestamp synchronized")
+        if price_field == "adverse" and len(contributions) > 1:
+            flags.add("conservative_intrabar_assumption")
+
+        total_unrealized = sum(risk.unrealized_pnl for risk in contributions)
+        margin_balance = account.wallet_balance + total_unrealized
+        initial_margin = sum(risk.initial_margin for risk in contributions)
+        maintenance = sum(risk.maintenance_margin for risk in contributions)
+        liquidated = bool(contributions) and margin_balance <= maintenance
+        targets = (
+            tuple(position.symbol for position in account.positions)
+            if liquidated
+            else ()
+        )
+        return RiskSnapshot(
+            margin_balance=margin_balance,
+            initial_margin=initial_margin,
+            maintenance_margin=maintenance,
+            available_balance=margin_balance - initial_margin,
+            per_position=tuple(contributions),
+            status="account_liquidation" if liquidated else "healthy",
+            liquidation_targets=targets,
+            fidelity_flags=tuple(sorted(flags)),
+        )
