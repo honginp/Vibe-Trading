@@ -204,3 +204,149 @@ class MarketRiskFrame:
             raise ValueError("source must not be empty")
         if len(self.fidelity_flags) != len(set(self.fidelity_flags)):
             raise ValueError("fidelity_flags must not contain duplicates")
+
+
+@dataclass(frozen=True)
+class PositionRisk:
+    """One position's contribution to an account risk decision."""
+
+    symbol: str
+    mark_price: float
+    notional: float
+    unrealized_pnl: float
+    initial_margin: float
+    maintenance_margin: float
+    margin_balance: float
+
+
+@dataclass(frozen=True)
+class RiskSnapshot:
+    """Deterministic risk calculation before any liquidation fill occurs."""
+
+    margin_balance: float
+    initial_margin: float
+    maintenance_margin: float
+    available_balance: float
+    per_position: tuple[PositionRisk, ...]
+    status: Literal["healthy", "position_liquidation", "account_liquidation"]
+    liquidation_targets: tuple[str, ...]
+    fidelity_flags: tuple[str, ...]
+
+
+def _select_mark_price(
+    position: PositionState,
+    frame: MarketRiskFrame,
+    price_field: str,
+) -> float:
+    if price_field == "adverse":
+        return frame.mark_low if position.quantity > 0 else frame.mark_high
+    if price_field not in {"mark_open", "mark_high", "mark_low", "mark_close"}:
+        raise ValueError(f"unsupported risk price field: {price_field}")
+    return float(getattr(frame, price_field))
+
+
+def _frame_for(
+    position: PositionState,
+    frames: dict[str, MarketRiskFrame],
+) -> MarketRiskFrame:
+    try:
+        frame = frames[position.symbol]
+    except KeyError as exc:
+        raise ValueError(f"missing risk frame for {position.symbol}") from exc
+    if frame.schedule.symbol != position.symbol:
+        raise ValueError(
+            f"maintenance schedule symbol {frame.schedule.symbol} does not match "
+            f"position {position.symbol}"
+        )
+    return frame
+
+
+def maintenance_margin(
+    position: PositionState,
+    mark_price: float,
+    schedule: MaintenanceSchedule,
+) -> float:
+    """Return symbol maintenance using the configured bracket formula."""
+    if schedule.symbol != position.symbol:
+        raise ValueError("maintenance schedule symbol does not match position")
+    _require_finite("mark_price", mark_price, positive=True)
+    notional = abs(position.quantity) * mark_price
+    for bracket in schedule.brackets:
+        if notional <= bracket.notional_cap:
+            return (
+                notional * bracket.maintenance_rate
+                - bracket.cumulative_maintenance_amount
+            )
+    raise ValueError(
+        f"maintenance schedule for {position.symbol} does not cover "
+        f"notional {notional}"
+    )
+
+
+def _position_risk(
+    position: PositionState,
+    frame: MarketRiskFrame,
+    price_field: str,
+    *,
+    margin_balance: float,
+) -> PositionRisk:
+    mark_price = _select_mark_price(position, frame, price_field)
+    unrealized = position.quantity * (mark_price - position.entry_price)
+    notional = abs(position.quantity) * mark_price
+    return PositionRisk(
+        symbol=position.symbol,
+        mark_price=mark_price,
+        notional=notional,
+        unrealized_pnl=unrealized,
+        initial_margin=notional / position.leverage,
+        maintenance_margin=maintenance_margin(position, mark_price, frame.schedule),
+        margin_balance=margin_balance + unrealized,
+    )
+
+
+def evaluate_isolated(
+    account: AccountState,
+    frames: dict[str, MarketRiskFrame],
+    price_field: str = "adverse",
+) -> RiskSnapshot:
+    """Evaluate each isolated position without cross-position collateral."""
+    if account.margin_mode != "isolated":
+        raise ValueError("evaluate_isolated requires an isolated account")
+
+    contributions: list[PositionRisk] = []
+    flags: set[str] = set()
+    for position in account.positions:
+        if position.isolated_margin is None:
+            raise ValueError(f"isolated_margin is required for {position.symbol}")
+        frame = _frame_for(position, frames)
+        flags.update(frame.fidelity_flags)
+        contributions.append(
+            _position_risk(
+                position,
+                frame,
+                price_field,
+                margin_balance=position.isolated_margin,
+            )
+        )
+
+    liquidation_targets = tuple(
+        risk.symbol
+        for risk in contributions
+        if risk.margin_balance <= risk.maintenance_margin
+    )
+    total_unrealized = sum(risk.unrealized_pnl for risk in contributions)
+    total_initial = sum(
+        position.isolated_margin or 0.0 for position in account.positions
+    )
+    total_maintenance = sum(risk.maintenance_margin for risk in contributions)
+    margin_balance = account.wallet_balance + total_unrealized
+    return RiskSnapshot(
+        margin_balance=margin_balance,
+        initial_margin=total_initial,
+        maintenance_margin=total_maintenance,
+        available_balance=margin_balance - total_initial,
+        per_position=tuple(contributions),
+        status="position_liquidation" if liquidation_targets else "healthy",
+        liquidation_targets=liquidation_targets,
+        fidelity_flags=tuple(sorted(flags)),
+    )
