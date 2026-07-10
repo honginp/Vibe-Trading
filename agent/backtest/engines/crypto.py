@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -14,6 +16,7 @@ from backtest.engines.base import BaseEngine
 from backtest.perpetual_risk import (
     AccountState,
     CrossMarginRiskModel,
+    ExecutionFrame,
     MaintenanceBracket,
     MaintenanceSchedule,
     MarketRiskFrame,
@@ -64,6 +67,7 @@ class CryptoEngine(BaseEngine):
         self.funding_pnl = 0.0
         self.trading_fees = 0.0
         self.liquidation_fees = 0.0
+        self.fidelity_flags: set[str] = set()
         self._strict_funding_applied: set[tuple[str, pd.Timestamp]] = set()
         self._blocked_symbols: set[str] = set()
         self._current_mark_prices: dict[str, float] = {}
@@ -79,6 +83,32 @@ class CryptoEngine(BaseEngine):
                 raise ValueError("margin_mode must be 'isolated' or 'cross'")
             if self.liquidation_fee_rate < 0:
                 raise ValueError("liquidation_fee_rate must be non-negative")
+            interval = config.get("interval")
+            if interval is not None:
+                self._validate_strict_interval(str(interval))
+
+    def _validate_strict_interval(self, interval: str) -> None:
+        if self.default_leverage < 100:
+            return
+        try:
+            resolution = pd.to_timedelta(interval)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid strict perpetual interval: {interval}") from exc
+        if resolution <= pd.Timedelta(0):
+            raise ValueError("strict perpetual interval must be positive")
+        if resolution > pd.Timedelta(hours=1):
+            raise ValueError(
+                "strict 100x perpetual backtests require intervals of one hour or less"
+            )
+        if resolution == pd.Timedelta(hours=1):
+            self.fidelity_flags.add(
+                "one_hour_resolution_not_sequence_precision"
+            )
+
+    def run_backtest(self, config: dict, *args, **kwargs) -> dict[str, Any]:
+        if self.perpetual_strict:
+            self._validate_strict_interval(str(config.get("interval", "1D")))
+        return super().run_backtest(config, *args, **kwargs)
 
     def can_execute(self, symbol: str, direction: int, bar: pd.Series) -> bool:
         """Crypto trades continuously; a liquidated symbol waits one bar."""
@@ -199,6 +229,7 @@ class CryptoEngine(BaseEngine):
                 raise ValueError(
                     f"strict perpetual frame missing {missing} for {symbol}"
                 )
+            ExecutionFrame(timestamp, float(bar["execution_open"]))
             rate = (
                 None
                 if pd.isna(bar["funding_rate"])
@@ -209,6 +240,10 @@ class CryptoEngine(BaseEngine):
                 if pd.isna(bar["funding_settlement_time"])
                 else pd.Timestamp(bar["funding_settlement_time"])
             )
+            if timestamp.hour in {0, 8, 16} and (rate is None or settlement is None):
+                raise ValueError(
+                    f"funding settlement data is required for {symbol} at {timestamp}"
+                )
             frames[symbol] = MarketRiskFrame(
                 timestamp=timestamp,
                 mark_open=float(bar["mark_open"]),
@@ -312,6 +347,23 @@ class CryptoEngine(BaseEngine):
                 account, active_frames, price_field
             )
         )
+        self.fidelity_flags.update(snapshot.fidelity_flags)
+        self.events.append(
+            {
+                "type": "risk_snapshot",
+                "timestamp": timestamp,
+                "phase": (
+                    "pre_execution" if price_field == "mark_open" else "post_execution"
+                ),
+                "status": snapshot.status,
+                "margin_balance": snapshot.margin_balance,
+                "initial_margin": snapshot.initial_margin,
+                "maintenance_margin": snapshot.maintenance_margin,
+                "available_balance": snapshot.available_balance,
+                "liquidation_targets": snapshot.liquidation_targets,
+                "fidelity_flags": snapshot.fidelity_flags,
+            }
+        )
         if snapshot.status == "healthy":
             return False
 
@@ -355,6 +407,13 @@ class CryptoEngine(BaseEngine):
                 "maintenance_margin": snapshot.maintenance_margin,
                 "price_field": price_field,
                 "fidelity_flags": snapshot.fidelity_flags,
+            }
+        )
+        self.events.append(
+            {
+                "type": "run_terminated",
+                "timestamp": timestamp,
+                "reason": "account_liquidation",
             }
         )
         return True
@@ -464,3 +523,99 @@ class CryptoEngine(BaseEngine):
         super()._execute_bars(*args, **kwargs)
         if self.perpetual_strict and self.terminal_status == "active":
             self.terminal_status = "completed"
+
+    def _risk_summary(self) -> dict[str, Any]:
+        schedules = {
+            symbol: {
+                "version": schedule.version,
+                "config_hash": schedule.config_hash,
+                "brackets": [
+                    {
+                        "notional_cap": bracket.notional_cap,
+                        "maintenance_rate": bracket.maintenance_rate,
+                        "cumulative_maintenance_amount": (
+                            bracket.cumulative_maintenance_amount
+                        ),
+                    }
+                    for bracket in schedule.brackets
+                ],
+            }
+            for symbol, schedule in self._schedules.items()
+        }
+        return {
+            "scope": "historical_backtest_only",
+            "model_fidelity": (
+                "simplified_backtest_model_not_identical_binance_liquidation_engine"
+            ),
+            "margin_mode": self.margin_mode,
+            "funding_mode": self.funding_mode,
+            "terminal_status": self.terminal_status,
+            "funding_settlements": sum(
+                event["type"] == "funding_payment" for event in self.events
+            ),
+            "funding_pnl": self.funding_pnl,
+            "trading_fees": self.trading_fees,
+            "liquidation_fees": self.liquidation_fees,
+            "position_liquidation_count": sum(
+                event["type"] == "position_liquidation" for event in self.events
+            ),
+            "account_liquidation_count": sum(
+                event["type"] == "account_liquidation" for event in self.events
+            ),
+            "maintenance_schedules": schedules,
+            "fidelity_flags": sorted(self.fidelity_flags),
+            "fee_model": {
+                "entry": "taker_rate",
+                "exit": "taker_rate",
+                "maker_rate_used": False,
+                "funding_and_liquidation_fees_separate": True,
+            },
+            "assumptions": [
+                "single_asset_usdt_collateral",
+                "no_open_order_margin",
+                "one_way_positions_only",
+                "adverse_same_bar_extrema_may_not_be_simultaneous",
+                "one_hour_is_a_resolution_ceiling_not_sequence_precision",
+            ],
+        }
+
+    def _write_risk_artifacts(self, run_dir: Path, metrics: dict) -> None:
+        if not self.perpetual_strict:
+            return
+        output = run_dir / "artifacts"
+        output.mkdir(parents=True, exist_ok=True)
+        summary = self._risk_summary()
+        metrics["perpetual_risk"] = summary
+        (output / "perpetual_risk.json").write_text(
+            json.dumps(summary, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        (output / "perpetual_events.json").write_text(
+            json.dumps(self.events, indent=2, ensure_ascii=False, default=str),
+            encoding="utf-8",
+        )
+
+    def _write_artifacts(
+        self,
+        run_dir: Path,
+        data_map: dict[str, pd.DataFrame],
+        dates: pd.DatetimeIndex,
+        equity_series: pd.Series,
+        bench_equity: pd.Series,
+        bench_ret: pd.Series,
+        target_pos: pd.DataFrame,
+        metrics: dict,
+        codes: list[str],
+    ) -> None:
+        self._write_risk_artifacts(run_dir, metrics)
+        super()._write_artifacts(
+            run_dir,
+            data_map,
+            dates,
+            equity_series,
+            bench_equity,
+            bench_ret,
+            target_pos,
+            metrics,
+            codes,
+        )

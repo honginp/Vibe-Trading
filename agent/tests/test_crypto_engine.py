@@ -11,6 +11,8 @@ Validates:
 
 from __future__ import annotations
 
+import json
+
 import pandas as pd
 import pytest
 
@@ -401,7 +403,7 @@ def _execute_strict(
 
 class TestStrictPerpetualEventOrder:
     def test_execution_open_is_used_and_both_market_fills_are_taker(self) -> None:
-        index = pd.DatetimeIndex([pd.Timestamp("2026-01-01T00:00:00Z")])
+        index = pd.DatetimeIndex([pd.Timestamp("2026-01-01T01:00:00Z")])
         frame = _strict_frame(
             index,
             execution_open=[60_123.0],
@@ -410,6 +412,7 @@ class TestStrictPerpetualEventOrder:
             mark_low=[59_950.0],
             mark_close=[60_000.0],
         )
+        frame["open"] = 1.0
         engine = _strict_engine("isolated", leverage=10.0, taker_rate=0.001)
 
         _execute_strict(
@@ -455,7 +458,7 @@ class TestStrictPerpetualEventOrder:
         assert funding[0]["amount"] > 0
 
     def test_isolated_liquidation_closes_one_position_and_run_continues(self) -> None:
-        index = pd.date_range("2026-01-01", periods=3, freq="h", tz="UTC")
+        index = pd.date_range("2026-01-01 01:00", periods=3, freq="h", tz="UTC")
         btc = _strict_frame(
             index,
             execution_open=[60_000.0] * 3,
@@ -495,7 +498,7 @@ class TestStrictPerpetualEventOrder:
         assert eth_trade.exit_time == index[2]
 
     def test_cross_liquidation_closes_all_positions_and_stops_run(self) -> None:
-        index = pd.date_range("2026-01-01", periods=3, freq="h", tz="UTC")
+        index = pd.date_range("2026-01-01 01:00", periods=3, freq="h", tz="UTC")
         btc = _strict_frame(
             index,
             execution_open=[60_000.0] * 3,
@@ -532,3 +535,97 @@ class TestStrictPerpetualEventOrder:
         assert len(engine.equity_snapshots) == 2
         assert {trade.exit_reason for trade in engine.trades} == {"account_liquidation"}
         assert not engine.positions
+
+
+class TestStrictPerpetualFidelity:
+    @pytest.mark.parametrize("interval", ["1D", "4h", "61min"])
+    def test_strict_100x_rejects_intervals_above_one_hour(self, interval: str) -> None:
+        with pytest.raises(ValueError, match="one hour"):
+            _strict_engine("cross", interval=interval)
+
+    def test_strict_100x_accepts_one_hour_as_resolution_ceiling(self) -> None:
+        engine = _strict_engine("cross", interval="1h")
+        assert "one_hour_resolution_not_sequence_precision" in engine.fidelity_flags
+
+    def test_strict_settlement_requires_rate_and_timestamp(self) -> None:
+        index = pd.DatetimeIndex([pd.Timestamp("2026-01-01T08:00:00Z")])
+        frame = _strict_frame(
+            index,
+            execution_open=[60_000.0],
+            mark_open=[60_000.0],
+            mark_high=[60_100.0],
+            mark_low=[59_900.0],
+            mark_close=[60_000.0],
+        )
+
+        with pytest.raises(ValueError, match="funding settlement"):
+            _strict_engine("isolated").before_rebalance_bar(
+                index[0], {"BTC-USDT-PERP": frame}, ["BTC-USDT-PERP"]
+            )
+
+    def test_strict_rejects_missing_mark_and_unsynchronized_symbols(self) -> None:
+        index = pd.DatetimeIndex([pd.Timestamp("2026-01-01T01:00:00Z")])
+        btc = _strict_frame(
+            index,
+            execution_open=[60_000.0],
+            mark_open=[60_000.0],
+            mark_high=[60_100.0],
+            mark_low=[59_900.0],
+            mark_close=[60_000.0],
+        ).drop(columns="mark_low")
+        eth = _strict_frame(
+            pd.DatetimeIndex([index[0] + pd.Timedelta(hours=1)]),
+            execution_open=[3_000.0],
+            mark_open=[3_000.0],
+            mark_high=[3_010.0],
+            mark_low=[2_990.0],
+            mark_close=[3_000.0],
+        )
+        engine = _strict_engine("cross")
+
+        with pytest.raises(ValueError, match="mark_low"):
+            engine.before_rebalance_bar(
+                index[0], {"BTC-USDT-PERP": btc}, ["BTC-USDT-PERP"]
+            )
+        with pytest.raises(ValueError, match="not synchronized"):
+            engine.before_rebalance_bar(
+                index[0],
+                {"BTC-USDT-PERP": btc.assign(mark_low=59_900.0), "ETH-USDT-PERP": eth},
+                ["BTC-USDT-PERP", "ETH-USDT-PERP"],
+            )
+
+    def test_risk_artifacts_separate_fees_and_record_schedule_hash(
+        self, tmp_path
+    ) -> None:
+        index = pd.DatetimeIndex([pd.Timestamp("2026-01-01T01:00:00Z")])
+        frame = _strict_frame(
+            index,
+            execution_open=[60_000.0],
+            mark_open=[60_000.0],
+            mark_high=[60_100.0],
+            mark_low=[59_900.0],
+            mark_close=[60_000.0],
+        )
+        engine = _strict_engine("isolated", interval="1h")
+        _execute_strict(
+            engine,
+            {"BTC-USDT-PERP": frame},
+            pd.DataFrame({"BTC-USDT-PERP": [1.0]}, index=index),
+        )
+
+        metrics: dict = {}
+        engine._write_risk_artifacts(tmp_path, metrics)
+
+        summary = json.loads(
+            (tmp_path / "artifacts" / "perpetual_risk.json").read_text("utf-8")
+        )
+        events = json.loads(
+            (tmp_path / "artifacts" / "perpetual_events.json").read_text("utf-8")
+        )
+        assert summary["margin_mode"] == "isolated"
+        assert summary["trading_fees"] == pytest.approx(engine.trading_fees)
+        assert summary["funding_pnl"] == 0.0
+        assert summary["liquidation_fees"] == 0.0
+        assert len(summary["maintenance_schedules"]["BTC-USDT-PERP"]["config_hash"]) == 64
+        assert any(event["type"] == "risk_snapshot" for event in events)
+        assert metrics["perpetual_risk"]["terminal_status"] == "completed"
