@@ -334,6 +334,31 @@ class BaseEngine(ABC):
         Default: no-op. Override in subclass as needed.
         """
 
+    def before_rebalance_bar(
+        self,
+        timestamp: pd.Timestamp,
+        data_map: Dict[str, pd.DataFrame],
+        codes: List[str],
+    ) -> bool:
+        """Run pre-execution market hooks; return True to stop the run."""
+        for code in codes:
+            if timestamp in data_map[code].index:
+                self.on_bar(code, data_map[code].loc[timestamp], timestamp)
+        return False
+
+    def after_rebalance_bar(
+        self,
+        timestamp: pd.Timestamp,
+        data_map: Dict[str, pd.DataFrame],
+        codes: List[str],
+    ) -> bool:
+        """Run post-execution market hooks; return True to stop the run."""
+        return False
+
+    def execution_open(self, bar: pd.Series) -> float:
+        """Return the normal market-fill price for a bar."""
+        return float(bar.get("open", bar.get("close", 0)))
+
     # ── PnL / margin calculation hooks ──
     # Override in FuturesBaseEngine to inject contract multiplier.
 
@@ -516,21 +541,23 @@ class BaseEngine(ABC):
         for i, ts in enumerate(dates):
             self._bar_idx = i
 
-            # a. Per-bar hooks (funding fees, liquidation checks)
-            for c in codes:
-                if ts in data_map[c].index:
-                    self.on_bar(c, data_map[c].loc[ts], ts)
+            # a. Pre-execution hooks (funding, existing-position risk)
+            stop_run = self.before_rebalance_bar(ts, data_map, codes)
 
             # b. Rebalance each symbol to target weight
             equity = self._calc_equity(close_df, ts)
-            for c in codes:
-                try:
-                    target_w = float(target_pos.at[ts, c]) if ts in target_pos.index else 0.0
-                    self._rebalance(c, target_w, data_map.get(c), ts, equity)
-                except Exception as exc:
-                    logger.warning("Rebalance failed for %s at %s: %s", c, ts, exc)
+            if not stop_run:
+                for c in codes:
+                    try:
+                        target_w = float(target_pos.at[ts, c]) if ts in target_pos.index else 0.0
+                        self._rebalance(c, target_w, data_map.get(c), ts, equity)
+                    except Exception as exc:
+                        logger.warning("Rebalance failed for %s at %s: %s", c, ts, exc)
 
-            # c. Record equity snapshot
+                # c. Post-execution hooks (new-position/adverse-price risk)
+                stop_run = self.after_rebalance_bar(ts, data_map, codes)
+
+            # d. Record equity snapshot
             snap_equity = self._calc_equity(close_df, ts)
             if self.positions and type(self)._calc_pnl is BaseEngine._calc_pnl:
                 _syms = list(self.positions.keys())
@@ -554,7 +581,10 @@ class BaseEngine(ABC):
                 positions=len(self.positions),
             ))
 
-        # d. Force close all remaining positions
+            if stop_run:
+                break
+
+        # e. Force close all remaining positions
         if len(dates) > 0:
             last_ts = dates[-1]
             for c in list(self.positions.keys()):
@@ -622,7 +652,7 @@ class BaseEngine(ABC):
             need_close = target_dir == 0 or target_dir != current_pos.direction
             if need_close:
                 if self.can_execute(symbol, 0, bar):
-                    open_price = float(bar.get("open", bar.get("close", 0)))
+                    open_price = self.execution_open(bar)
                     price = self.apply_slippage(open_price, -current_pos.direction)
                     self._close_position(symbol, price, ts, "signal")
                 else:
@@ -633,7 +663,7 @@ class BaseEngine(ABC):
             if not self.can_execute(symbol, target_dir, bar):
                 return  # blocked (e.g. A-share no-short)
 
-            open_price = float(bar.get("open", bar.get("close", 0)))
+            open_price = self.execution_open(bar)
             if open_price <= 0:
                 return
 

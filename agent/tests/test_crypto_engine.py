@@ -17,9 +17,6 @@ import pytest
 from backtest.engines.crypto import CryptoEngine
 from backtest.engines._market_hooks import (
     FUNDING_HOURS as _FUNDING_HOURS,
-    _TIER_TABLE,
-    calc_crypto_funding_fee,
-    check_crypto_liquidation,
     _maintenance_rate,
 )
 from backtest.models import Position
@@ -96,17 +93,16 @@ class TestCommission:
         # 1 BTC × $60000 × 0.0005 = $30
         assert comm == pytest.approx(30.0)
 
-    def test_close_uses_maker(self) -> None:
+    def test_close_uses_taker_for_market_fill(self) -> None:
         engine = _make_engine(taker_rate=0.0005, maker_rate=0.0002)
         comm = engine.calc_commission(1.0, 60000.0, 1, is_open=False)
-        # 1 BTC × $60000 × 0.0002 = $12
-        assert comm == pytest.approx(12.0)
+        assert comm == pytest.approx(30.0)
 
-    def test_taker_higher_than_maker(self) -> None:
+    def test_entry_and_exit_market_fills_use_same_taker_rate(self) -> None:
         engine = _make_engine()
         open_comm = engine.calc_commission(1.0, 60000.0, 1, is_open=True)
         close_comm = engine.calc_commission(1.0, 60000.0, 1, is_open=False)
-        assert open_comm > close_comm
+        assert open_comm == close_comm
 
 
 # ---------------------------------------------------------------------------
@@ -327,3 +323,212 @@ class TestMaintenanceRate:
 
     def test_maximum_tier(self) -> None:
         assert _maintenance_rate(100_000_000) == 0.10
+
+
+# ---------------------------------------------------------------------------
+# Strict historical USD-M event order
+# ---------------------------------------------------------------------------
+
+
+def _strict_engine(margin_mode: str, **overrides) -> CryptoEngine:
+    bracket = {
+        "notional_cap": 1_000_000.0,
+        "maintenance_rate": 0.004,
+        "cumulative_maintenance_amount": 0.0,
+    }
+    config = {
+        "initial_cash": 1_000.0,
+        "leverage": 100.0,
+        "maker_rate": 0.0002,
+        "taker_rate": 0.0,
+        "slippage": 0.0,
+        "perpetual_strict": True,
+        "funding_mode": "data",
+        "margin_mode": margin_mode,
+        "liquidation_fee_rate": 0.0,
+        "maintenance_schedules": {
+            symbol: {"version": "test-v1", "brackets": [bracket]}
+            for symbol in ("BTC-USDT-PERP", "ETH-USDT-PERP")
+        },
+    }
+    config.update(overrides)
+    return CryptoEngine(config)
+
+
+def _strict_frame(
+    index: pd.DatetimeIndex,
+    *,
+    execution_open: list[float],
+    mark_open: list[float],
+    mark_high: list[float],
+    mark_low: list[float],
+    mark_close: list[float],
+    funding_rate: list[float | None] | None = None,
+    settlements: list[pd.Timestamp | None] | None = None,
+) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "open": execution_open,
+            "high": mark_high,
+            "low": mark_low,
+            "close": mark_close,
+            "volume": [1.0] * len(index),
+            "execution_open": execution_open,
+            "mark_open": mark_open,
+            "mark_high": mark_high,
+            "mark_low": mark_low,
+            "mark_close": mark_close,
+            "funding_rate": funding_rate or [None] * len(index),
+            "funding_settlement_time": settlements or [None] * len(index),
+        },
+        index=index,
+    )
+
+
+def _execute_strict(
+    engine: CryptoEngine,
+    data_map: dict[str, pd.DataFrame],
+    targets: pd.DataFrame,
+) -> None:
+    close = pd.DataFrame(
+        {symbol: frame["close"] for symbol, frame in data_map.items()},
+        index=targets.index,
+    )
+    engine._execute_bars(
+        targets.index, data_map, close, targets, list(targets.columns)
+    )
+
+
+class TestStrictPerpetualEventOrder:
+    def test_execution_open_is_used_and_both_market_fills_are_taker(self) -> None:
+        index = pd.DatetimeIndex([pd.Timestamp("2026-01-01T00:00:00Z")])
+        frame = _strict_frame(
+            index,
+            execution_open=[60_123.0],
+            mark_open=[60_000.0],
+            mark_high=[60_050.0],
+            mark_low=[59_950.0],
+            mark_close=[60_000.0],
+        )
+        engine = _strict_engine("isolated", leverage=10.0, taker_rate=0.001)
+
+        _execute_strict(
+            engine,
+            {"BTC-USDT-PERP": frame},
+            pd.DataFrame({"BTC-USDT-PERP": [1.0]}, index=index),
+        )
+
+        trade = engine.trades[0]
+        assert trade.entry_price == 60_123.0
+        expected_entry = trade.size * trade.entry_price * 0.001
+        expected_exit = trade.size * trade.exit_price * 0.001
+        assert trade.commission == pytest.approx(expected_entry + expected_exit)
+
+    def test_funding_applies_only_to_position_open_before_settlement(self) -> None:
+        index = pd.DatetimeIndex(
+            [
+                pd.Timestamp("2026-01-01T00:00:00Z"),
+                pd.Timestamp("2026-01-01T08:00:00Z"),
+            ]
+        )
+        frame = _strict_frame(
+            index,
+            execution_open=[60_000.0, 60_000.0],
+            mark_open=[60_000.0, 60_000.0],
+            mark_high=[60_100.0, 60_100.0],
+            mark_low=[59_900.0, 59_900.0],
+            mark_close=[60_000.0, 60_000.0],
+            funding_rate=[0.001, 0.001],
+            settlements=[index[0], index[1]],
+        )
+        engine = _strict_engine("isolated", leverage=10.0)
+
+        _execute_strict(
+            engine,
+            {"BTC-USDT-PERP": frame},
+            pd.DataFrame({"BTC-USDT-PERP": [1.0, 1.0]}, index=index),
+        )
+
+        funding = [event for event in engine.events if event["type"] == "funding_payment"]
+        assert len(funding) == 1
+        assert funding[0]["timestamp"] == index[1]
+        assert funding[0]["amount"] > 0
+
+    def test_isolated_liquidation_closes_one_position_and_run_continues(self) -> None:
+        index = pd.date_range("2026-01-01", periods=3, freq="h", tz="UTC")
+        btc = _strict_frame(
+            index,
+            execution_open=[60_000.0] * 3,
+            mark_open=[60_000.0] * 3,
+            mark_high=[60_100.0] * 3,
+            mark_low=[59_950.0, 59_000.0, 59_900.0],
+            mark_close=[60_000.0, 59_500.0, 60_000.0],
+        )
+        eth = _strict_frame(
+            index,
+            execution_open=[3_000.0] * 3,
+            mark_open=[3_000.0] * 3,
+            mark_high=[3_010.0] * 3,
+            mark_low=[2_995.0] * 3,
+            mark_close=[3_000.0] * 3,
+        )
+        targets = pd.DataFrame(
+            {
+                "BTC-USDT-PERP": [0.5, 0.5, 0.0],
+                "ETH-USDT-PERP": [0.5, 0.5, 0.5],
+            },
+            index=index,
+        )
+        engine = _strict_engine("isolated")
+
+        _execute_strict(engine, {"BTC-USDT-PERP": btc, "ETH-USDT-PERP": eth}, targets)
+
+        liquidations = [
+            event for event in engine.events if event["type"] == "position_liquidation"
+        ]
+        assert [event["symbol"] for event in liquidations] == ["BTC-USDT-PERP"]
+        assert liquidations[0]["timestamp"] == index[1]
+        assert engine.terminal_status == "completed"
+        assert len(engine.equity_snapshots) == 3
+        eth_trade = next(trade for trade in engine.trades if trade.symbol == "ETH-USDT-PERP")
+        assert eth_trade.exit_reason == "end_of_backtest"
+        assert eth_trade.exit_time == index[2]
+
+    def test_cross_liquidation_closes_all_positions_and_stops_run(self) -> None:
+        index = pd.date_range("2026-01-01", periods=3, freq="h", tz="UTC")
+        btc = _strict_frame(
+            index,
+            execution_open=[60_000.0] * 3,
+            mark_open=[60_000.0] * 3,
+            mark_high=[60_100.0] * 3,
+            mark_low=[59_950.0, 58_000.0, 60_000.0],
+            mark_close=[60_000.0] * 3,
+        )
+        eth = _strict_frame(
+            index,
+            execution_open=[3_000.0] * 3,
+            mark_open=[3_000.0] * 3,
+            mark_high=[3_010.0] * 3,
+            mark_low=[2_995.0, 2_940.0, 3_000.0],
+            mark_close=[3_000.0] * 3,
+        )
+        targets = pd.DataFrame(
+            {
+                "BTC-USDT-PERP": [0.5, 0.5, 0.5],
+                "ETH-USDT-PERP": [0.5, 0.5, 0.5],
+            },
+            index=index,
+        )
+        engine = _strict_engine("cross")
+
+        _execute_strict(engine, {"BTC-USDT-PERP": btc, "ETH-USDT-PERP": eth}, targets)
+
+        liquidations = [
+            event for event in engine.events if event["type"] == "account_liquidation"
+        ]
+        assert len(liquidations) == 1
+        assert liquidations[0]["timestamp"] == index[1]
+        assert engine.terminal_status == "account_liquidation"
+        assert len(engine.equity_snapshots) == 2
+        assert {trade.exit_reason for trade in engine.trades} == {"account_liquidation"}
+        assert not engine.positions
