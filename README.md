@@ -303,7 +303,7 @@ One `get_market_data` call, **18 free market-data sources** (plus the optional *
 | `yfinance` | US / HK | none | wrapper |
 | `finnhub` · `alphavantage` · `tiingo` · `fmp` | US | key | optional providers |
 | `qveris` | global multi-asset | key · credits | **premium marketplace** — 63+ providers via one key (explicit-only, never in auto fallback) |
-| `okx` · `ccxt` | crypto | none | OKX + 100+ exchanges |
+| `okx` · `ccxt` | crypto | none | OKX + 100+ exchanges; explicit Binance USD-M historical frames |
 | `futu` | HK / A | OpenD | optional local FutuOpenD |
 | `local` | any | none | your own CSV / Parquet / DuckDB via `local:` prefix |
 
@@ -313,6 +313,8 @@ One `get_market_data` call, **18 free market-data sources** (plus the optional *
 - **US** → `yahoo` · `stooq` · `sina` · `eastmoney` · `yfinance` · `tiingo` · `fmp` · `finnhub` · `alphavantage` · `akshare` · `local`
 - **HK** → `eastmoney` · `yahoo` · `futu` · `yfinance` · `akshare` · `local`
 - **Crypto** → `okx` · `ccxt` · `yfinance` · `local` &nbsp;·&nbsp; *(futures / fund / macro / forex → `tushare`/`akshare` → `local`)*
+
+For Binance USD-M perpetual research, request an explicit symbol such as `BTC-USDT-PERP` through the CCXT loader. Perpetual frames keep market-fill `execution_open` separate from `mark_open`, `mark_high`, `mark_low`, and `mark_close`, and include `funding_rate` plus `funding_settlement_time`. Missing or unsynchronized mark/funding history is an error: this path does not silently fall back to spot candles or fixed funding. It is historical-data support only, not paper or live execution.
 
 Beyond OHLCV, **18 read-only data tools** reach into fundamentals & flow — fund flow, dragon-tiger, northbound, margin, block trades, shareholder count, lockup, sector, research reports, news, SEC filings, financial statements, options chains, institutional holdings, market screening, symbol search, and macro — all exposed over MCP. An explicit `local:` symbol never silently falls back to a network source.
 
