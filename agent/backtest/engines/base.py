@@ -272,6 +272,10 @@ class BaseEngine(ABC):
         self.positions: Dict[str, Position] = {}
         self.trades: List[TradeRecord] = []
         self.equity_snapshots: List[EquitySnapshot] = []
+        self.position_adjustment = str(config.get("position_adjustment", "hold"))
+        if self.position_adjustment not in {"hold", "rebalance"}:
+            raise ValueError("position_adjustment must be 'hold' or 'rebalance'")
+        self.position_events: List[dict] = []
         self._bar_idx: int = 0
         self._active_symbol: str = ""  # set by _rebalance/_close_position for subclass use
 
@@ -358,6 +362,9 @@ class BaseEngine(ABC):
     def execution_open(self, bar: pd.Series) -> float:
         """Return the normal market-fill price for a bar."""
         return float(bar.get("open", bar.get("close", 0)))
+
+    def _emit_position_event(self, event: dict) -> None:
+        self.position_events.append(event)
 
     # ── PnL / margin calculation hooks ──
     # Override in FuturesBaseEngine to inject contract multiplier.
@@ -647,6 +654,16 @@ class BaseEngine(ABC):
 
         bar = df.loc[ts]
 
+        if (
+            current_pos is not None
+            and target_dir == current_pos.direction
+            and self.position_adjustment == "rebalance"
+        ):
+            self._resize_same_direction(
+                symbol, current_pos, target_weight, bar, ts, equity
+            )
+            return
+
         # Close if target is flat or direction changed
         if current_pos is not None:
             need_close = target_dir == 0 or target_dir != current_pos.direction
@@ -702,6 +719,72 @@ class BaseEngine(ABC):
                 entry_bar_idx=self._bar_idx,
                 entry_commission=comm,
             )
+
+    def _resize_same_direction(
+        self,
+        symbol: str,
+        position: Position,
+        target_weight: float,
+        bar: pd.Series,
+        timestamp: pd.Timestamp,
+        equity: float,
+    ) -> None:
+        if not self.can_execute(symbol, position.direction, bar):
+            return
+        raw_price = self.execution_open(bar)
+        if raw_price <= 0:
+            return
+        price = self.apply_slippage(raw_price, position.direction)
+        target_notional = abs(target_weight) * equity * position.leverage
+        target_size = self.round_size(
+            self._calc_raw_size(symbol, target_notional, price), price
+        )
+        if target_size <= position.size:
+            return
+
+        requested_delta = target_size - position.size
+        unit_margin = self._calc_margin(symbol, 1.0, price, position.leverage)
+        unit_fee = self.calc_commission(
+            1.0, price, position.direction, is_open=True
+        )
+        affordable_delta = self.capital / (unit_margin + unit_fee)
+        delta = self.round_size(min(requested_delta, affordable_delta), price)
+        if delta <= 0:
+            return
+        margin = self._calc_margin(symbol, delta, price, position.leverage)
+        fee = self.calc_commission(
+            delta, price, position.direction, is_open=True
+        )
+        if margin + fee > self.capital:
+            return
+
+        new_size = position.size + delta
+        weighted_entry = (
+            position.size * position.entry_price + delta * price
+        ) / new_size
+        self.capital -= margin + fee
+        self.positions[symbol] = Position(
+            symbol=symbol,
+            direction=position.direction,
+            entry_price=weighted_entry,
+            entry_time=position.entry_time,
+            size=new_size,
+            leverage=position.leverage,
+            entry_bar_idx=position.entry_bar_idx,
+            entry_commission=position.entry_commission + fee,
+        )
+        self._emit_position_event(
+            {
+                "type": "position_scaled_in",
+                "timestamp": timestamp,
+                "symbol": symbol,
+                "before_quantity": position.direction * position.size,
+                "after_quantity": position.direction * new_size,
+                "delta_quantity": position.direction * delta,
+                "price": price,
+                "fee": fee,
+            }
+        )
 
     def _close_position(
         self,

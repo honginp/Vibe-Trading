@@ -230,3 +230,52 @@ class TestSafePrice:
         dates = pd.DatetimeIndex([pd.Timestamp("2025-01-02")])
         close_df = pd.DataFrame({"X": [np.nan]}, index=dates)
         assert BaseEngine._safe_price(close_df, dates[0], "X", 10.0) == 10.0
+
+
+# ---------------------------------------------------------------------------
+# Opt-in same-direction position adjustment
+# ---------------------------------------------------------------------------
+
+
+def _rebalance_twice(position_adjustment: str) -> tuple[ChinaAEngine, float, float]:
+    dates = pd.DatetimeIndex(
+        [pd.Timestamp("2025-01-02"), pd.Timestamp("2025-01-03")]
+    )
+    frame = pd.DataFrame(
+        {
+            "open": [10.0, 10.0],
+            "close": [10.0, 10.0],
+            "pre_close": [10.0, 10.0],
+        },
+        index=dates,
+    )
+    engine = ChinaAEngine(
+        {
+            "initial_cash": 100_000.0,
+            "slippage": 0.0,
+            "position_adjustment": position_adjustment,
+        }
+    )
+    engine._bar_idx = 0
+    engine._rebalance("000001.SZ", 0.5, frame, dates[0], 100_000.0)
+    before = engine.positions["000001.SZ"].size
+    engine._bar_idx = 1
+    engine._rebalance("000001.SZ", 0.8, frame, dates[1], 100_000.0)
+    after = engine.positions["000001.SZ"].size
+    return engine, before, after
+
+
+class TestPositionAdjustmentContract:
+    def test_default_hold_ignores_same_direction_weight_changes(self) -> None:
+        engine, before, after = _rebalance_twice("hold")
+        assert after == before
+        assert engine.position_events == []
+
+    def test_rebalance_adjusts_same_direction_target(self) -> None:
+        engine, before, after = _rebalance_twice("rebalance")
+        assert after > before
+        assert engine.position_events[-1]["type"] == "position_scaled_in"
+
+    def test_position_adjustment_rejects_unknown_mode(self) -> None:
+        with pytest.raises(ValueError, match="position_adjustment"):
+            ChinaAEngine({"position_adjustment": "martingale"})
