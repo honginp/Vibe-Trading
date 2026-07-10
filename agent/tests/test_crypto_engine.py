@@ -12,6 +12,7 @@ Validates:
 from __future__ import annotations
 
 import json
+import math
 
 import pandas as pd
 import pytest
@@ -782,3 +783,125 @@ class TestPositionScaleOutAccounting:
         assert engine.trades[0].size > 0
         assert engine.positions["BTC-USDT"].direction == -1
         assert engine.positions["BTC-USDT"].size > 0
+
+
+def _bracket_jump_schedules() -> dict:
+    return {
+        symbol: {
+            "version": "jump-v1",
+            "brackets": [
+                {
+                    "notional_cap": 50_000.0,
+                    "maintenance_rate": 0.004,
+                    "cumulative_maintenance_amount": 0.0,
+                },
+                {
+                    "notional_cap": 1_000_000.0,
+                    "maintenance_rate": 0.02,
+                    "cumulative_maintenance_amount": 0.0,
+                },
+            ],
+        }
+        for symbol in ("BTC-USDT-PERP", "ETH-USDT-PERP")
+    }
+
+
+class TestScaledPositionRiskIntegration:
+    @pytest.mark.parametrize(
+        ("margin_mode", "liquidation_event", "terminal_status"),
+        [
+            ("isolated", "position_liquidation", "completed"),
+            ("cross", "account_liquidation", "account_liquidation"),
+        ],
+    )
+    def test_scale_in_changes_bracket_and_liquidation_outcome(
+        self,
+        margin_mode: str,
+        liquidation_event: str,
+        terminal_status: str,
+    ) -> None:
+        index = pd.date_range("2026-01-01 01:00", periods=2, freq="h", tz="UTC")
+        frame = _strict_frame(
+            index,
+            execution_open=[60_000.0, 60_000.0],
+            mark_open=[60_000.0, 60_000.0],
+            mark_high=[60_000.0, 60_000.0],
+            mark_low=[60_000.0, 60_000.0],
+            mark_close=[60_000.0, 60_000.0],
+        )
+        engine = _strict_engine(
+            margin_mode,
+            interval="1h",
+            position_adjustment="rebalance",
+            maintenance_schedules=_bracket_jump_schedules(),
+        )
+
+        _execute_strict(
+            engine,
+            {"BTC-USDT-PERP": frame},
+            pd.DataFrame({"BTC-USDT-PERP": [0.4, 0.8]}, index=index),
+        )
+
+        event_types = [event["type"] for event in engine.events]
+        assert "position_scaled_in" in event_types
+        assert liquidation_event in event_types
+        assert engine.terminal_status == terminal_status
+        assert not engine.positions
+
+    def test_100x_scaling_stress_keeps_account_values_finite(self) -> None:
+        index = pd.date_range("2026-01-01 01:00", periods=5, freq="h", tz="UTC")
+        btc = _strict_frame(
+            index,
+            execution_open=[60_000.0, 60_100.0, 59_900.0, 60_200.0, 60_000.0],
+            mark_open=[60_000.0] * 5,
+            mark_high=[60_100.0] * 5,
+            mark_low=[59_900.0] * 5,
+            mark_close=[60_000.0] * 5,
+        )
+        eth = _strict_frame(
+            index,
+            execution_open=[3_000.0, 2_995.0, 3_005.0, 3_000.0, 3_010.0],
+            mark_open=[3_000.0] * 5,
+            mark_high=[3_005.0] * 5,
+            mark_low=[2_995.0] * 5,
+            mark_close=[3_000.0] * 5,
+        )
+        targets = pd.DataFrame(
+            {
+                "BTC-USDT-PERP": [0.2, 0.35, 0.1, 0.3, 0.0],
+                "ETH-USDT-PERP": [0.2, 0.1, 0.35, 0.1, 0.0],
+            },
+            index=index,
+        )
+        engine = _strict_engine(
+            "cross",
+            interval="1h",
+            position_adjustment="rebalance",
+            taker_rate=0.0005,
+        )
+
+        _execute_strict(
+            engine,
+            {"BTC-USDT-PERP": btc, "ETH-USDT-PERP": eth},
+            targets,
+        )
+
+        numeric = [
+            engine.capital,
+            engine.funding_pnl,
+            engine.trading_fees,
+            engine.liquidation_fees,
+            *[snapshot.equity for snapshot in engine.equity_snapshots],
+        ]
+        numeric.extend(
+            value
+            for event in engine.events
+            if event["type"] == "risk_snapshot"
+            for value in (
+                event["margin_balance"],
+                event["initial_margin"],
+                event["maintenance_margin"],
+                event["available_balance"],
+            )
+        )
+        assert all(math.isfinite(value) for value in numeric)

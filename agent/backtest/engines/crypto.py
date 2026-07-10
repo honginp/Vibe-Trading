@@ -442,9 +442,40 @@ class CryptoEngine(BaseEngine):
         equity: float,
     ) -> None:
         before = self.positions.get(symbol)
+        event_count = len(self.position_events)
         super()._rebalance(symbol, target_weight, df, ts, equity)
         after = self.positions.get(symbol)
-        if not self.perpetual_strict or after is None or after is before:
+        if not self.perpetual_strict:
+            return
+        adjustment_events = self.position_events[event_count:]
+        if before is not None and adjustment_events:
+            event = adjustment_events[-1]
+            if after is not None and after.direction == before.direction:
+                self.trading_fees += float(event["fee"])
+                if self.margin_mode == "isolated":
+                    old_margin = self._isolated_margins.get(
+                        symbol,
+                        self._calc_margin(
+                            symbol,
+                            before.size,
+                            before.entry_price,
+                            before.leverage,
+                        ),
+                    )
+                    if event["type"] == "position_scaled_in":
+                        added_margin = self._calc_margin(
+                            symbol,
+                            abs(float(event["delta_quantity"])),
+                            float(event["price"]),
+                            before.leverage,
+                        )
+                        self._isolated_margins[symbol] = old_margin + added_margin
+                    else:
+                        self._isolated_margins[symbol] = (
+                            old_margin * after.size / before.size
+                        )
+            return
+        if after is None or after is before:
             return
         margin = self._calc_margin(
             symbol, after.size, after.entry_price, after.leverage
@@ -463,6 +494,11 @@ class CryptoEngine(BaseEngine):
                 "fee": after.entry_commission,
             }
         )
+
+    def _emit_position_event(self, event: dict) -> None:
+        super()._emit_position_event(event)
+        if self.perpetual_strict:
+            self.events.append(dict(event))
 
     def _close_position(
         self,
