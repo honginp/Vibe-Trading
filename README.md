@@ -320,6 +320,8 @@ The opt-in crypto-engine setting `perpetual_strict: true` supports both isolated
 
 This is a conservative historical backtest model, not an identical reproduction of Binance's liquidation engine. It excludes open orders, maker fills, hedge mode, non-USDT collateral, COIN-M, partial liquidation, ADL, insurance-fund replay, portfolio margin, paper trading, and live execution. Run artifacts record risk events, terminal status, funding P&L, taker trading fees, liquidation fees, maintenance-bracket version/hash, and fidelity flags separately.
 
+Same-direction target changes remain backward-compatible: `position_adjustment: hold` is the default and keeps the original position unchanged. Opt in with `position_adjustment: rebalance` to scale only the quantity delta. Scale-ins use delta margin and a weighted-average entry; scale-outs release margin, realize proportional P&L, and retain the remaining entry fee pro rata. Every delta is a taker fill and emits `position_scaled_in` or `position_scaled_out`; the signal engine still outputs target weights in `[-1, 1]` and does not embed martingale logic.
+
 Beyond OHLCV, **18 read-only data tools** reach into fundamentals & flow — fund flow, dragon-tiger, northbound, margin, block trades, shareholder count, lockup, sector, research reports, news, SEC filings, financial statements, options chains, institutional holdings, market screening, symbol search, and macro — all exposed over MCP. An explicit `local:` symbol never silently falls back to a network source.
 
 <!-- QVERIS-START -->
