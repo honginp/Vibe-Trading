@@ -590,6 +590,98 @@ class TestStrictPerpetualLifecycle:
             event["event_type"] for event in engine._perpetual_events
         ].count("position_liquidation") == 1
 
+    def test_dynamic_isolated_view_is_point_in_time_after_funding(self) -> None:
+        dates = pd.date_range("2026-01-01", periods=2, freq="h", tz="UTC")
+        frame = _strict_frame(
+            dates,
+            mark_open=[100.0, 105.0],
+            mark_high=[100.0, 105.0],
+            mark_low=[100.0, 105.0],
+            mark_close=[100.0, 105.0],
+            funding_rate=[0.0, 0.001],
+            settlements=[None, dates[1]],
+        )
+        data_map = {"BTC-USDT-PERP": frame}
+        codes = list(data_map)
+        engine = _strict_engine(
+            position_adjustment="rebalance",
+            leverage=10.0,
+            taker_rate=0.0,
+            maker_rate=0.0,
+        )
+
+        engine._bar_idx = 0
+        assert not engine.before_rebalance_bar(dates[0], data_map, codes)
+        engine._execute_target_rebalance(
+            {codes[0]: 0.5}, data_map, dates[0], 1_000.0, codes
+        )
+        assert not engine.after_rebalance_bar(dates[0], data_map, codes)
+        engine._bar_idx = 1
+        assert not engine.before_rebalance_bar(dates[1], data_map, codes)
+
+        context, account = engine.dynamic_signal_views(dates[1], data_map, codes)
+        position = account.positions[0]
+
+        assert context.mark_open == ((codes[0], 105.0),)
+        assert account.initial_capital == 1_000.0
+        assert account.wallet_balance == pytest.approx(994.75)
+        assert account.total_unrealized_pnl == pytest.approx(250.0)
+        assert account.equity == pytest.approx(1_244.75)
+        assert account.available_balance == pytest.approx(719.75)
+        assert account.funding_paid == pytest.approx(5.25)
+        assert account.fees_paid == 0.0
+        assert account.realized_pnl == 0.0
+        assert position.signed_quantity == pytest.approx(50.0)
+        assert position.isolated_margin == pytest.approx(494.75)
+        assert position.maintenance_margin == pytest.approx(21.0)
+        assert position.margin_ratio == pytest.approx(744.75 / 21.0)
+        assert position.bars_held == 1
+
+        object.__setattr__(position, "signed_quantity", 999.0)
+        assert engine.positions[codes[0]].size == pytest.approx(50.0)
+
+    def test_dynamic_cross_view_uses_shared_account_margin_ratio(self) -> None:
+        dates = pd.date_range("2026-01-01", periods=1, freq="h", tz="UTC")
+        btc = _strict_frame(
+            dates,
+            price=100.0,
+            mark_open=[110.0],
+            mark_high=[110.0],
+            mark_low=[110.0],
+            mark_close=[110.0],
+        )
+        eth = _strict_frame(
+            dates,
+            price=50.0,
+            mark_open=[45.0],
+            mark_high=[45.0],
+            mark_low=[45.0],
+            mark_close=[45.0],
+        )
+        data_map = {"BTC-USDT-PERP": btc, "ETH-USDT-PERP": eth}
+        codes = list(data_map)
+        engine = _strict_engine(
+            margin_mode="cross",
+            position_adjustment="rebalance",
+            leverage=10.0,
+            taker_rate=0.0,
+            maker_rate=0.0,
+        )
+        engine._execute_target_rebalance(
+            {symbol: 0.4 for symbol in codes}, data_map, dates[0], 1_000.0, codes
+        )
+
+        _, account = engine.dynamic_signal_views(dates[0], data_map, codes)
+
+        assert account.equity == pytest.approx(1_000.0)
+        assert account.available_balance == pytest.approx(200.0)
+        assert [position.unrealized_pnl for position in account.positions] == pytest.approx(
+            [400.0, -400.0]
+        )
+        assert [position.margin_ratio for position in account.positions] == pytest.approx(
+            [31.25, 31.25]
+        )
+
     def test_isolated_liquidation_closes_only_breached_position(self) -> None:
         dates = pd.date_range("2026-01-01", periods=2, freq="h", tz="UTC")
         btc = _strict_frame(

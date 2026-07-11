@@ -15,6 +15,11 @@ from typing import Any
 
 import pandas as pd
 
+from backtest.dynamic_signals import (
+    AccountSnapshot,
+    DynamicBarContext,
+    DynamicPositionSnapshot,
+)
 from backtest.engines.base import BaseEngine
 from backtest.engines._market_hooks import (
     calc_crypto_funding_fee,
@@ -289,6 +294,107 @@ class CryptoEngine(BaseEngine):
             positions=positions,
             margin_mode=self.margin_mode,
             terminal_status=self.terminal_status,
+        )
+
+    def dynamic_signal_views(
+        self,
+        timestamp: pd.Timestamp,
+        data_map: dict[str, pd.DataFrame],
+        codes: list[str],
+    ) -> tuple[DynamicBarContext, AccountSnapshot]:
+        """Build immutable point-in-time views from strict mark-open state."""
+        if not self.perpetual_strict:
+            raise ValueError("dynamic signal views require perpetual_strict=true")
+
+        # Keep direct callers honest too. During the normal loop this rebuilds
+        # the same synchronized frames already validated by the pre-fill hook.
+        self._build_strict_frames(timestamp, data_map, codes)
+        account = self._account_state()
+        active_frames = {
+            position.symbol: self._risk_frames[position.symbol]
+            for position in account.positions
+        }
+        risk = (
+            evaluate_isolated(account, active_frames, "mark_open")
+            if self.margin_mode == "isolated"
+            else CrossMarginRiskModel().evaluate(account, active_frames, "mark_open")
+        )
+        risk_by_symbol = {
+            position_risk.symbol: position_risk
+            for position_risk in risk.per_position
+        }
+        shared_ratio = (
+            risk.margin_balance / risk.maintenance_margin
+            if self.margin_mode == "cross" and risk.maintenance_margin > 0
+            else None
+        )
+        positions = []
+        for symbol in sorted(self.positions):
+            position = self.positions[symbol]
+            position_risk = risk_by_symbol[symbol]
+            margin_ratio = shared_ratio
+            if self.margin_mode == "isolated":
+                margin_ratio = (
+                    position_risk.margin_balance / position_risk.maintenance_margin
+                    if position_risk.maintenance_margin > 0
+                    else None
+                )
+            positions.append(
+                DynamicPositionSnapshot(
+                    symbol=symbol,
+                    signed_quantity=position.direction * position.size,
+                    entry_price=position.entry_price,
+                    leverage=position.leverage,
+                    isolated_margin=(
+                        self._isolated_margins.get(symbol)
+                        if self.margin_mode == "isolated"
+                        else None
+                    ),
+                    unrealized_pnl=position_risk.unrealized_pnl,
+                    maintenance_margin=position_risk.maintenance_margin,
+                    margin_ratio=margin_ratio,
+                    bars_held=max(self._bar_idx - position.entry_bar_idx, 0),
+                )
+            )
+
+        funding_pnl = sum(
+            float(event.get("funding_pnl", 0.0))
+            for event in self._perpetual_events
+            if event["event_type"] == "funding_settlement"
+        )
+        trading_fees = sum(
+            float(event.get("trading_fee", 0.0))
+            for event in self._perpetual_events
+            if event["event_type"] == "market_fill"
+        )
+        liquidation_fees = sum(
+            float(event.get("liquidation_fee", 0.0))
+            for event in self._perpetual_events
+            if event["event_type"] in {"position_liquidation", "account_liquidation"}
+        )
+        return (
+            DynamicBarContext(
+                timestamp=timestamp,
+                mark_open=tuple(
+                    (symbol, self._risk_frames[symbol].mark_open)
+                    for symbol in codes
+                ),
+            ),
+            AccountSnapshot(
+                timestamp=timestamp,
+                initial_capital=self.initial_capital,
+                wallet_balance=account.wallet_balance,
+                equity=risk.margin_balance,
+                total_unrealized_pnl=sum(
+                    position.unrealized_pnl for position in risk.per_position
+                ),
+                available_balance=risk.available_balance,
+                margin_mode=self.margin_mode,
+                positions=tuple(positions),
+                funding_paid=-funding_pnl,
+                fees_paid=trading_fees + liquidation_fees,
+                realized_pnl=sum(trade.pnl for trade in self.trades),
+            ),
         )
 
     def _evaluate_and_liquidate(
