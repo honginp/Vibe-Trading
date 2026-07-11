@@ -279,6 +279,35 @@ def _load_optimizer(config: Dict[str, Any]) -> Optional[Callable]:
     return optimize
 
 
+def _normalise_dynamic_targets(raw: Any, codes: List[str]) -> Dict[str, float]:
+    """Validate one callback result and apply the existing gross-weight cap."""
+    if not isinstance(raw, dict):
+        raise ValueError("dynamic strategy must return a dict of target weights")
+    unknown = sorted(set(raw) - set(codes))
+    if unknown:
+        raise ValueError(f"dynamic strategy returned unknown symbols: {unknown}")
+
+    targets: Dict[str, float] = {}
+    for code in codes:
+        value = raw.get(code, 0.0)
+        if isinstance(value, bool):
+            raise ValueError(f"dynamic target for {code} must be a finite number")
+        try:
+            target = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"dynamic target for {code} must be a finite number"
+            ) from exc
+        if not np.isfinite(target) or not -1.0 <= target <= 1.0:
+            raise ValueError(f"dynamic target for {code} must be finite in [-1, 1]")
+        targets[code] = target
+
+    gross = sum(abs(value) for value in targets.values())
+    if gross > 1.0:
+        targets = {code: value / gross for code, value in targets.items()}
+    return targets
+
+
 def _normalise_fundamental_fields(config: Dict[str, Any]) -> dict[str, list[str]]:
     """Read the optional statement-table field map from backtest config."""
     raw_fields = config.get("fundamental_fields")
@@ -392,6 +421,7 @@ class BaseEngine(ABC):
         self.position_adjustment = str(config.get("position_adjustment", "hold")).lower()
         if self.position_adjustment not in {"hold", "rebalance"}:
             raise ValueError("position_adjustment must be 'hold' or 'rebalance'")
+        self.signal_mode = str(config.get("signal_mode", "precomputed"))
         # Markets that clear at or below zero (e.g. EU day-ahead power) opt in
         # to opening on negative-price bars. Default False preserves the legacy
         # "reject any open_price <= 0" behavior. An exactly-zero open is always
@@ -604,6 +634,68 @@ class BaseEngine(ABC):
         """Return the price observable when open orders are sized."""
         return float(bar.get("open", bar.get("close", 0)))
 
+    def dynamic_signal_views(
+        self,
+        timestamp: pd.Timestamp,
+        data_map: Dict[str, pd.DataFrame],
+        codes: List[str],
+    ) -> tuple[Any, Any]:
+        raise ValueError("dynamic signals are not supported by this engine")
+
+    def record_dynamic_decision(
+        self, context: Any, account: Any, targets: Dict[str, float]
+    ) -> None:
+        """Optional persistence hook for a dynamic strategy decision."""
+
+    @staticmethod
+    def _dynamic_error(error: str, signal_mode: str, required: str) -> ValueError:
+        return ValueError(
+            json.dumps(
+                {
+                    "error": error,
+                    "signal_mode": signal_mode,
+                    "required": required,
+                },
+                sort_keys=True,
+            )
+        )
+
+    def _validate_signal_mode(self, config: Dict[str, Any], signal_engine: Any) -> None:
+        mode = str(config.get("signal_mode", "precomputed"))
+        self.signal_mode = mode
+        if mode not in {"precomputed", "dynamic"}:
+            raise self._dynamic_error(
+                "unsupported signal mode", mode, "signal_mode"
+            )
+        if mode == "precomputed":
+            return
+        if self.position_adjustment != "rebalance":
+            raise self._dynamic_error(
+                "dynamic signals require position rebalancing",
+                mode,
+                "position_adjustment=rebalance",
+            )
+        if config.get("optimizer"):
+            raise self._dynamic_error(
+                "dynamic signals cannot use a full-matrix optimizer",
+                mode,
+                "optimizer unset",
+            )
+        if type(self).__name__ != "CryptoEngine" or not getattr(
+            self, "perpetual_strict", False
+        ):
+            raise self._dynamic_error(
+                "dynamic signals require strict historical perpetuals",
+                mode,
+                "CryptoEngine perpetual_strict=true",
+            )
+        if not callable(getattr(signal_engine, "generate_dynamic", None)):
+            raise self._dynamic_error(
+                "dynamic strategy callback is missing",
+                mode,
+                "generate_dynamic(context, account)",
+            )
+
     # ── PnL / margin calculation hooks ──
     # Override in FuturesBaseEngine to inject contract multiplier.
 
@@ -665,6 +757,7 @@ class BaseEngine(ABC):
         Returns:
             Metrics dictionary.
         """
+        self._validate_signal_mode(config, signal_engine)
         codes = config.get("codes", [])
         interval = config.get("interval", "1D")
         extra_fields = config.get("extra_fields") or None
@@ -683,38 +776,58 @@ class BaseEngine(ABC):
         data_map = _maybe_enrich_fundamentals(data_map, config)
         data_map = _maybe_enrich_events(data_map, config)
 
-        # 2. Generate signals
-        signal_map = signal_engine.generate(data_map)
-        if not isinstance(signal_map, dict):
-            print(json.dumps({"error": (
-                f"SignalEngine.generate() must return Dict[str, pd.Series], "
-                f"got {type(signal_map).__name__}. "
-                "Return a dict mapping symbol codes to pandas Series of signals."
-            )}))
-            sys.exit(1)
-        for _code, _sig in signal_map.items():
-            if not isinstance(_sig, pd.Series):
+        # 2-3. Generate and align precomputed signals, or build an empty
+        # target matrix that the dynamic callback fills one bar at a time.
+        if self.signal_mode == "precomputed":
+            signal_map = signal_engine.generate(data_map)
+            if not isinstance(signal_map, dict):
                 print(json.dumps({"error": (
-                    f"SignalEngine.generate() returned {type(_sig).__name__} for '{_code}', "
-                    "expected pd.Series. Each value must be a pandas Series with DatetimeIndex."
+                    f"SignalEngine.generate() must return Dict[str, pd.Series], "
+                    f"got {type(signal_map).__name__}. "
+                    "Return a dict mapping symbol codes to pandas Series of signals."
                 )}))
                 sys.exit(1)
-        valid_codes = sorted(c for c in signal_map if c in data_map)
-        if not valid_codes:
-            print(json.dumps({"error": "No valid signals generated"}))
-            sys.exit(1)
-
-        # 3. Pre-compute target weights (with optimizer)
-        opt_fn = _load_optimizer(config)
-        dates, close_df, target_pos, ret_df = _align(
-            data_map, signal_map, valid_codes, optimizer=opt_fn,
-        )
+            for _code, _sig in signal_map.items():
+                if not isinstance(_sig, pd.Series):
+                    print(json.dumps({"error": (
+                        f"SignalEngine.generate() returned {type(_sig).__name__} for '{_code}', "
+                        "expected pd.Series. Each value must be a pandas Series with DatetimeIndex."
+                    )}))
+                    sys.exit(1)
+            valid_codes = sorted(c for c in signal_map if c in data_map)
+            if not valid_codes:
+                print(json.dumps({"error": "No valid signals generated"}))
+                sys.exit(1)
+            opt_fn = _load_optimizer(config)
+            dates, close_df, target_pos, ret_df = _align(
+                data_map, signal_map, valid_codes, optimizer=opt_fn,
+            )
+        else:
+            valid_codes = sorted(c for c in codes if c in data_map)
+            if not valid_codes:
+                raise ValueError("No configured dynamic symbols were loaded")
+            zero_signals = {
+                code: pd.Series(0.0, index=data_map[code].index)
+                for code in valid_codes
+            }
+            dates, close_df, target_pos, ret_df = _align(
+                data_map, zero_signals, valid_codes
+            )
 
         # Sync codes after _align may have dropped all-NaN symbols
         valid_codes = [c for c in valid_codes if c in target_pos.columns]
 
         # 4. Bar-by-bar execution
-        self._execute_bars(dates, data_map, close_df, target_pos, valid_codes)
+        self._execute_bars(
+            dates,
+            data_map,
+            close_df,
+            target_pos,
+            valid_codes,
+            dynamic_strategy=(
+                signal_engine if self.signal_mode == "dynamic" else None
+            ),
+        )
 
         # 5. Build output series
         equity_series = pd.Series(
@@ -855,6 +968,7 @@ class BaseEngine(ABC):
         close_df: pd.DataFrame,
         target_pos: pd.DataFrame,
         codes: List[str],
+        dynamic_strategy: Any = None,
     ) -> None:
         """Bar-by-bar execution with market rule enforcement."""
         # Pre-extract numpy arrays for O(1) indexed access instead of DataFrame.at[]
@@ -872,6 +986,16 @@ class BaseEngine(ABC):
 
             stop_run = self.before_rebalance_bar(ts, data_map, codes)
 
+            dynamic_targets: Dict[str, float] | None = None
+            if not stop_run and dynamic_strategy is not None:
+                context, account = self.dynamic_signal_views(ts, data_map, codes)
+                dynamic_targets = _normalise_dynamic_targets(
+                    dynamic_strategy.generate_dynamic(context, account), codes
+                )
+                for code, target in dynamic_targets.items():
+                    target_pos.at[ts, code] = target
+                self.record_dynamic_decision(context, account, dynamic_targets)
+
             # a. Value the book at prices observable when orders execute.
             # Rebalances happen at the bar open, so using close_df[ts] here
             # would let the yet-unknown decision-bar close affect order size.
@@ -879,7 +1003,11 @@ class BaseEngine(ABC):
             target_weights: Dict[str, Optional[float]] = {}
             for c in codes:
                 try:
-                    val = _target_arr[i, _code_to_col[c]]
+                    val = (
+                        dynamic_targets[c]
+                        if dynamic_targets is not None
+                        else _target_arr[i, _code_to_col[c]]
+                    )
                     target_weights[c] = (
                         None if stop_run else (float(val) if not np.isnan(val) else 0.0)
                     )

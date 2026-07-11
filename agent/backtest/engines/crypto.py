@@ -10,6 +10,9 @@ Market rules:
 
 from __future__ import annotations
 
+from dataclasses import asdict, is_dataclass
+import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +43,21 @@ from backtest.perpetual_risk import (
     RiskSnapshot,
     evaluate_isolated,
 )
+
+
+def _strict_json_value(value: Any) -> Any:
+    """Convert decision evidence to strict JSON, mapping non-finite values to null."""
+    if is_dataclass(value):
+        return _strict_json_value(asdict(value))
+    if isinstance(value, pd.Timestamp):
+        return value.isoformat()
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(key): _strict_json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_strict_json_value(item) for item in value]
+    return value
 
 
 class CryptoEngine(BaseEngine):
@@ -82,6 +100,7 @@ class CryptoEngine(BaseEngine):
         self._schedule_cache: dict[tuple[str, str], MaintenanceSchedule] = {}
         self._risk_frames: dict[str, MarketRiskFrame] = {}
         self._blocked_symbols: set[str] = set()
+        self.dynamic_decisions: list[dict[str, Any]] = []
         self._funding_applied: set = set()   # (symbol, date, hour) — per-slot dedup
         self._funding_daily_done: set = set()  # (symbol, date) — daily fallback dedup
 
@@ -397,6 +416,21 @@ class CryptoEngine(BaseEngine):
             ),
         )
 
+    def record_dynamic_decision(
+        self,
+        context: DynamicBarContext,
+        account: AccountSnapshot,
+        targets: dict[str, float],
+    ) -> None:
+        self.dynamic_decisions.append(
+            {
+                "timestamp": context.timestamp,
+                "bar_context": asdict(context),
+                "account_snapshot": asdict(account),
+                "target_weights": dict(targets),
+            }
+        )
+
     def _evaluate_and_liquidate(
         self, timestamp: pd.Timestamp, price_field: str
     ) -> bool:
@@ -529,7 +563,15 @@ class CryptoEngine(BaseEngine):
             reason="target_rebalance",
         )
 
-    def _execute_bars(self, dates, data_map, close_df, target_pos, codes) -> None:
+    def _execute_bars(
+        self,
+        dates,
+        data_map,
+        close_df,
+        target_pos,
+        codes,
+        dynamic_strategy: Any = None,
+    ) -> None:
         if self.perpetual_strict:
             try:
                 close_df = pd.DataFrame(
@@ -537,7 +579,14 @@ class CryptoEngine(BaseEngine):
                 )
             except KeyError as exc:
                 raise ValueError(f"missing strict mark-close data: {exc}") from exc
-        super()._execute_bars(dates, data_map, close_df, target_pos, codes)
+        super()._execute_bars(
+            dates,
+            data_map,
+            close_df,
+            target_pos,
+            codes,
+            dynamic_strategy=dynamic_strategy,
+        )
         if self.perpetual_strict and self.terminal_status == "active":
             self.terminal_status = "completed"
 
@@ -609,6 +658,10 @@ class CryptoEngine(BaseEngine):
                 maintenance_bracket_versions=self._maintenance_bracket_versions,
                 market_risk_sources=sorted(self._market_risk_sources),
             )
+            if self.signal_mode == "dynamic":
+                summary["fidelity_flags"] = sorted(
+                    set(summary["fidelity_flags"]) | {"dynamic_signal_mode"}
+                )
             metrics.update(
                 {
                     "perpetual_funding_settlements": summary["funding_settlement_count"],
@@ -617,6 +670,7 @@ class CryptoEngine(BaseEngine):
                     "perpetual_liquidated_positions": summary["liquidated_position_count"],
                     "perpetual_trading_fees": summary["total_trading_fee"],
                     "perpetual_liquidation_fees": summary["total_liquidation_fee"],
+                    "perpetual_fidelity_flags": summary["fidelity_flags"],
                 }
             )
         super()._write_artifacts(
@@ -632,6 +686,21 @@ class CryptoEngine(BaseEngine):
         )
         if summary is not None:
             write_perpetual_evidence(run_dir, self._perpetual_events, summary)
+        if self.signal_mode == "dynamic":
+            output = run_dir / "artifacts"
+            output.mkdir(parents=True, exist_ok=True)
+            rows = [
+                json.dumps(
+                    _strict_json_value(row),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    sort_keys=True,
+                )
+                for row in self.dynamic_decisions
+            ]
+            (output / "account_snapshots.jsonl").write_text(
+                "\n".join(rows) + ("\n" if rows else ""), encoding="utf-8"
+            )
 
     def on_bar(self, symbol: str, bar: pd.Series, timestamp: pd.Timestamp) -> None:
         """Crypto per-bar hooks: funding fee + liquidation check."""
