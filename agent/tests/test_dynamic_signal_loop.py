@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 from backtest.engines.base import _normalise_dynamic_targets
-from backtest.engines.crypto import CryptoEngine
+from backtest.engines.crypto import CryptoEngine, _strict_json_value
 
 
 SYMBOL = "BTC-USDT-PERP"
@@ -181,6 +181,15 @@ def test_dynamic_targets_fill_missing_symbols_and_normalise_gross_weight() -> No
         "ETH-USDT-PERP": -0.5,
         "SOL-USDT-PERP": 0.0,
     }
+
+
+def test_dynamic_audit_maps_non_finite_values_to_json_null() -> None:
+    safe = _strict_json_value(
+        {"nan": float("nan"), "positive_inf": float("inf"), "ok": 1.0}
+    )
+
+    assert safe == {"nan": None, "positive_inf": None, "ok": 1.0}
+    assert json.loads(json.dumps(safe, allow_nan=False))["nan"] is None
 
 
 def test_precomputed_mode_remains_on_generate_path_without_dynamic_artifacts(
