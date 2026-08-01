@@ -12,6 +12,7 @@ Validates:
 from __future__ import annotations
 
 import json
+import math
 
 import pandas as pd
 import pytest
@@ -748,3 +749,172 @@ class TestStrictPerpetualLifecycle:
             "BTC-USDT-PERP": "position_liquidation",
             "ETH-USDT-PERP": "end_of_backtest",
         }
+
+    def test_rebalance_records_delta_market_fills_with_own_taker_fees(self) -> None:
+        dates = pd.date_range("2026-01-01", periods=3, freq="h", tz="UTC")
+        engine = _strict_engine(position_adjustment="rebalance", taker_rate=0.001)
+
+        _run_strict(
+            engine,
+            {"BTC-USDT-PERP": _strict_frame(dates)},
+            {"BTC-USDT-PERP": [0.25, 0.50, 0.20]},
+        )
+
+        fills = [
+            event
+            for event in engine._perpetual_events
+            if event["event_type"] == "market_fill"
+        ]
+        assert [event["action"] for event in fills] == [
+            "open",
+            "increase",
+            "reduce",
+            "close",
+        ]
+        for event, sign in zip(fills[1:3], [1, -1]):
+            assert event["execution_price_source"] == "execution_open"
+            assert event["signed_quantity"] * sign > 0
+            assert event["before_size"] != event["after_size"]
+            assert event["trading_fee"] == pytest.approx(
+                abs(event["signed_quantity"]) * 100.0 * 0.001
+            )
+
+    def test_rebalance_funding_precedes_increase_at_preincrease_size(self) -> None:
+        dates = pd.date_range("2026-01-01", periods=3, freq="h", tz="UTC")
+        engine = _strict_engine(position_adjustment="rebalance", taker_rate=0.001)
+        frame = _strict_frame(
+            dates,
+            funding_rate=[0.0, 0.001, 0.0],
+            settlements=[None, dates[1], None],
+        )
+
+        _run_strict(
+            engine,
+            {"BTC-USDT-PERP": frame},
+            {"BTC-USDT-PERP": [0.25, 0.50, 0.20]},
+        )
+
+        funding = next(
+            event
+            for event in engine._perpetual_events
+            if event["event_type"] == "funding_settlement"
+        )
+        increase = next(
+            event
+            for event in engine._perpetual_events
+            if event["event_type"] == "market_fill" and event["action"] == "increase"
+        )
+        assert funding["signed_quantity"] == pytest.approx(25.0)
+        assert funding["sequence"] < increase["sequence"]
+
+    def test_rebalance_scales_isolated_collateral_with_committed_sizes(self) -> None:
+        class MarginSnapshotEngine(CryptoEngine):
+            def __init__(self, config: dict) -> None:
+                super().__init__(config)
+                self.margin_states: list[tuple[float, float]] = []
+
+            def after_rebalance_bar(self, timestamp, data_map, codes) -> bool:
+                stop = super().after_rebalance_bar(timestamp, data_map, codes)
+                position = self.positions["BTC-USDT-PERP"]
+                self.margin_states.append(
+                    (position.size, self._isolated_margins[position.symbol])
+                )
+                return stop
+
+        dates = pd.date_range("2026-01-01", periods=3, freq="h", tz="UTC")
+        engine = MarginSnapshotEngine(
+            {
+                **_strict_engine(
+                    position_adjustment="rebalance", taker_rate=0.001
+                ).config
+            }
+        )
+
+        _run_strict(
+            engine,
+            {"BTC-USDT-PERP": _strict_frame(dates)},
+            {"BTC-USDT-PERP": [0.25, 0.50, 0.20]},
+        )
+
+        before_increase, after_increase, after_reduction = engine.margin_states
+        assert after_increase[1] > before_increase[1]
+        assert after_reduction[1] == pytest.approx(
+            after_increase[1] * after_reduction[0] / after_increase[0]
+        )
+
+    def test_cross_rebalance_increase_precedes_adverse_account_liquidation(self) -> None:
+        dates = pd.date_range("2026-01-01", periods=2, freq="h", tz="UTC")
+        engine = _strict_engine(
+            initial_cash=1_000.0,
+            position_adjustment="rebalance",
+            taker_rate=0.0,
+            maker_rate=0.0,
+            margin_mode="cross",
+        )
+        frame = _strict_frame(dates, mark_low=[100.0, 80.0])
+
+        _run_strict(
+            engine,
+            {"BTC-USDT-PERP": frame},
+            {"BTC-USDT-PERP": [0.25, 0.50]},
+        )
+
+        increase = next(
+            event
+            for event in engine._perpetual_events
+            if event["event_type"] == "market_fill" and event["action"] == "increase"
+        )
+        liquidation = next(
+            event
+            for event in engine._perpetual_events
+            if event["event_type"] == "account_liquidation"
+        )
+        assert increase["sequence"] < liquidation["sequence"]
+        assert not engine.positions
+        assert engine.terminal_status == "account_liquidation"
+
+    def test_strict_100x_rebalance_stays_finite_without_breach(self) -> None:
+        dates = pd.date_range("2026-01-01", periods=3, freq="h", tz="UTC")
+        engine = _strict_engine(
+            interval="1H",
+            leverage=100.0,
+            position_adjustment="rebalance",
+            taker_rate=0.001,
+        )
+
+        _run_strict(
+            engine,
+            {"BTC-USDT-PERP": _strict_frame(dates)},
+            {"BTC-USDT-PERP": [0.02, 0.03, 0.01]},
+        )
+
+        assert {
+            event["action"]
+            for event in engine._perpetual_events
+            if event["event_type"] == "market_fill"
+        } >= {"increase", "reduce"}
+        for snapshot in engine.equity_snapshots:
+            assert math.isfinite(snapshot.equity)
+            assert math.isfinite(snapshot.capital)
+        for trade in engine.trades:
+            assert math.isfinite(trade.pnl)
+            assert math.isfinite(trade.commission)
+        for event in engine._perpetual_events:
+            if event["event_type"] == "risk_snapshot":
+                for field in (
+                    "margin_balance",
+                    "initial_margin",
+                    "maintenance_margin",
+                    "available_balance",
+                ):
+                    assert math.isfinite(event[field])
+                for position in event["positions"]:
+                    for field in (
+                        "mark_price",
+                        "notional",
+                        "unrealized_pnl",
+                        "initial_margin",
+                        "maintenance_margin",
+                        "margin_balance",
+                    ):
+                        assert math.isfinite(position[field])

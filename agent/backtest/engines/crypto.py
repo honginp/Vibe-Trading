@@ -369,6 +369,58 @@ class CryptoEngine(BaseEngine):
             return super().after_rebalance_bar(timestamp, data_map, codes)
         return self._evaluate_and_liquidate(timestamp, "adverse")
 
+    def after_position_adjustment(
+        self,
+        *,
+        action: str,
+        timestamp: pd.Timestamp,
+        before,
+        after,
+        execution_price: float,
+        trading_fee: float,
+        realized_pnl: float = 0.0,
+        released_margin: float = 0.0,
+    ) -> None:
+        super().after_position_adjustment(
+            action=action,
+            timestamp=timestamp,
+            before=before,
+            after=after,
+            execution_price=execution_price,
+            trading_fee=trading_fee,
+            realized_pnl=realized_pnl,
+            released_margin=released_margin,
+        )
+        if not self.perpetual_strict:
+            return
+
+        size_delta = after.size - before.size
+        if self.margin_mode == "isolated":
+            if action == "increase":
+                self._isolated_margins[after.symbol] += self._calc_margin(
+                    after.symbol, size_delta, execution_price, after.leverage
+                )
+            else:
+                self._isolated_margins[after.symbol] *= after.size / before.size
+
+        signed_delta = after.direction * size_delta
+        self._record_event(
+            timestamp,
+            "market_fill",
+            action="increase" if action == "increase" else "reduce",
+            symbol=after.symbol,
+            side="buy" if signed_delta > 0 else "sell",
+            signed_quantity=signed_delta,
+            before_size=before.size,
+            after_size=after.size,
+            execution_price=execution_price,
+            execution_price_source="execution_open",
+            trading_fee=trading_fee,
+            realized_pnl=realized_pnl,
+            released_margin=released_margin,
+            reason="target_rebalance",
+        )
+
     def _execute_bars(self, dates, data_map, close_df, target_pos, codes) -> None:
         if self.perpetual_strict:
             try:
