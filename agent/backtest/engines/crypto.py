@@ -126,6 +126,8 @@ class CryptoEngine(BaseEngine):
 
     def apply_slippage(self, price: float, direction: int) -> float:
         """Slippage: unfavourable direction."""
+        if self.perpetual_strict:
+            return price
         return price * (1 + direction * self.slippage_rate)
 
     def execution_open(self, bar: pd.Series) -> float:
@@ -393,6 +395,10 @@ class CryptoEngine(BaseEngine):
         )
         if not self.perpetual_strict:
             return
+        if action == "partial_reduction":
+            action = "reduce"
+        if action not in {"increase", "reduce"}:
+            raise ValueError(f"unexpected position adjustment action: {action}")
 
         size_delta = after.size - before.size
         if self.margin_mode == "isolated":
@@ -407,7 +413,7 @@ class CryptoEngine(BaseEngine):
         self._record_event(
             timestamp,
             "market_fill",
-            action="increase" if action == "increase" else "reduce",
+            action=action,
             symbol=after.symbol,
             side="buy" if signed_delta > 0 else "sell",
             signed_quantity=signed_delta,

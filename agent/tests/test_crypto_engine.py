@@ -918,3 +918,60 @@ class TestStrictPerpetualLifecycle:
                         "margin_balance",
                     ):
                         assert math.isfinite(position[field])
+
+    def test_strict_rebalance_fills_ignore_configured_slippage(self) -> None:
+        dates = pd.date_range("2026-01-01", periods=3, freq="h", tz="UTC")
+        engine = _strict_engine(
+            position_adjustment="rebalance",
+            slippage=0.10,
+            taker_rate=0.0,
+            maker_rate=0.0,
+        )
+        frame = _strict_frame(
+            dates,
+            execution_open=[101.0, 102.0, 103.0],
+            mark=[113.3, 113.3, 113.3],
+        )
+
+        _run_strict(
+            engine,
+            {"BTC-USDT-PERP": frame},
+            {"BTC-USDT-PERP": [0.25, 0.50, 0.20]},
+        )
+
+        fills = {
+            event["action"]: event
+            for event in engine._perpetual_events
+            if event["event_type"] == "market_fill"
+            and event["action"] in {"open", "increase", "reduce"}
+        }
+        assert {
+            action: fill["execution_price"] for action, fill in fills.items()
+        } == {
+            "open": 101.0,
+            "increase": 102.0,
+            "reduce": 103.0,
+        }
+
+    def test_strict_adjustment_rejects_unknown_action_before_mutation(self) -> None:
+        engine = _strict_engine()
+        before = Position(
+            "BTC-USDT-PERP", 1, 100.0, pd.Timestamp("2026-01-01"), 10.0, 10.0
+        )
+        after = Position(
+            "BTC-USDT-PERP", 1, 100.0, pd.Timestamp("2026-01-01"), 5.0, 10.0
+        )
+        engine._isolated_margins[before.symbol] = 100.0
+
+        with pytest.raises(ValueError, match="unexpected position adjustment action"):
+            engine.after_position_adjustment(
+                action="unexpected",
+                timestamp=pd.Timestamp("2026-01-01T01:00:00Z"),
+                before=before,
+                after=after,
+                execution_price=100.0,
+                trading_fee=0.0,
+            )
+
+        assert engine._isolated_margins[before.symbol] == 100.0
+        assert engine._perpetual_events == []
