@@ -152,7 +152,10 @@ class PositionState:
         if self.accumulated_entry_fee < 0:
             raise ValueError("accumulated_entry_fee must be non-negative")
         if self.isolated_margin is not None:
-            _require_finite("isolated_margin", self.isolated_margin, positive=True)
+            # Funding can exhaust isolated collateral immediately before the
+            # engine evaluates risk. Preserve that finite state so the
+            # position liquidates instead of failing during snapshot assembly.
+            _require_finite("isolated_margin", self.isolated_margin)
 
 
 @dataclass(frozen=True)

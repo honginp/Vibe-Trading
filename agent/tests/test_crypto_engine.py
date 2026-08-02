@@ -501,10 +501,6 @@ class TestHistoricalFundingRate:
 
 
 class TestStrictPerpetualLifecycle:
-    def test_strict_rebalance_fails_closed_until_margin_integration(self) -> None:
-        with pytest.raises(ValueError, match="strict USD-M position rebalancing"):
-            _strict_engine(position_adjustment="rebalance")
-
     @pytest.mark.parametrize("interval", ["3m", "60m", "4H", "1D"])
     def test_strict_100x_rejects_unsupported_or_coarse_intervals(
         self, interval: str
@@ -568,6 +564,31 @@ class TestStrictPerpetualLifecycle:
         _run_strict(engine, {"BTC-USDT-PERP": frame}, {"BTC-USDT-PERP": [1.0, 0.0]})
 
         assert engine.capital == pytest.approx(990.0, abs=0.001)
+
+    def test_funding_that_exhausts_isolated_margin_liquidates_position(self) -> None:
+        dates = pd.date_range("2026-01-01", periods=2, freq="8h", tz="UTC")
+        frame = _strict_frame(
+            dates,
+            funding_rate=[0.0, 0.02],
+            settlements=[dates[0], dates[1]],
+        )
+        engine = _strict_engine(
+            leverage=100.0,
+            interval="1H",
+            taker_rate=0.0,
+            maker_rate=0.0,
+        )
+
+        _run_strict(
+            engine,
+            {"BTC-USDT-PERP": frame},
+            {"BTC-USDT-PERP": [1.0, 1.0]},
+        )
+
+        assert engine.terminal_status == "completed"
+        assert [
+            event["event_type"] for event in engine._perpetual_events
+        ].count("position_liquidation") == 1
 
     def test_isolated_liquidation_closes_only_breached_position(self) -> None:
         dates = pd.date_range("2026-01-01", periods=2, freq="h", tz="UTC")
